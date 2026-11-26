@@ -2,17 +2,19 @@
 
 An interactive look at San Francisco's city budget, FY2010–FY2028: what the City planned to spend (adopted budget), what it actually spent, and where the money comes from.
 
-**Live dashboard: coming soon.** In the meantime you can run it locally (see below).
+**[Open the dashboard »](https://azadmehr-sf-budget-explorer-app-yxtvnq.streamlit.app)**
 
 ## What you can do
 - **What's surprising**: cards flagging patterns found automatically. Examples: departments growing much faster than the city overall, lines that run over budget year after year, taxes that have stalled.
 - **Drill down** by organization (service area → department → category → object), by spending type, by revenue source, or by fund. Click any bar to go a level deeper.
+- **See who was paid**: for any spending selection, the vendors, nonprofits and agencies the City actually paid (FY2019 on), plus a searchable list of all payees by year.
 - **Compare any two years**, in nominal dollars, inflation-adjusted dollars, or dollars per resident.
 - **Download** the line items behind any selection as CSV.
 
 ## Data
 - Source: [DataSF Budget dataset](https://data.sfgov.org/d/xdgd-c79v) (adopted budgets) and the [Controller's actuals](https://data.sfgov.org/d/bpnb-jwfb), published by the City and County of San Francisco.
 - This app runs on a snapshot in `data/` (Parquet), refreshed each budget cycle. Snapshot date: November 26, 2026.
+- Payee detail: [Controller's Vendor Payments](https://data.sfgov.org/d/n9pm-xkyq), FY2019 onward, matched to the same departments and accounts. Payments between City departments and payroll aren't vendor payments, so payee totals are lower than spending.
 - Department and service-area views show **direct** spending. Transfers between funds are excluded because they're booked inconsistently across years.
 - Program-level detail exists only through FY2018. Many account names changed in the FY2019 financial-system migration; they're standardized where they match.
 - Inflation adjustment uses Bay Area CPI. Per-resident figures use SF population. FY2027–28 assume 3% inflation and flat population.

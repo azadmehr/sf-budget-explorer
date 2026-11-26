@@ -24,6 +24,9 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 SNAPSHOT = os.path.exists(os.path.join(DATA_DIR, "v_app.parquet"))   # public copy: local Parquet + DuckDB
 VIEW = "v_app" if SNAPSHOT else "workspace.sf_budget.v_app"
 ADJ_TABLE = "dim_year_adj" if SNAPSHOT else "workspace.sf_budget.dim_year_adj"
+HAS_PAY = SNAPSHOT and os.path.exists(os.path.join(DATA_DIR, "payments.parquet"))   # DataSF vendor payments
+PAY_COLS = {"org_group", "dept", "bucket", "character", "object", "sub_object", "fund_type", "fund"}
+PAY_START = 2019
 FEEDBACK_URL = os.environ.get("FEEDBACK_URL", "https://github.com/azadmehr/sf-budget-explorer/issues/new/choose")
 WAREHOUSE_ID = os.environ.get("DATABRICKS_WAREHOUSE_ID", "3fadcb038eb8597b")
 CACHE_TTL = 300
@@ -58,6 +61,7 @@ PAGES = {
                   levels=[("fund_type", "Fund type"), ("fund", "Fund"), ("dept", "Department"),
                           ("bucket", "Category"), ("character", "Type")]),
     "items": dict(icon=":material/table_rows:", title="Line items for the current selection"),
+    **({"payees": dict(icon=":material/groups:", title="Who was paid: vendors & grantees")} if HAS_PAY else {}),
     "about": dict(icon=":material/info:", title="About the data & queries"),
 }
 PAGES = {"insights": dict(icon=":material/lightbulb:", title="What's surprising"), **PAGES}
@@ -77,7 +81,7 @@ def _cfg():
 def _duck():
     import duckdb
     con = duckdb.connect()
-    for t in ("v_app", "dim_year_adj"):
+    for t in ("v_app", "dim_year_adj") + (("payments",) if HAS_PAY else ()):
         con.execute(f"CREATE TABLE {t} AS SELECT * FROM read_parquet('{os.path.join(DATA_DIR, t + '.parquet')}')")
     return con
 
@@ -164,7 +168,7 @@ ss.setdefault("paths", {p: [] for p in EXPLORERS})
 if "pending" in ss:
     pg, new_path = ss.pop("pending")
     ss.paths = {**ss.paths, pg: new_path}
-if ss.page in EXPLORERS:
+if ss.page in EXPLORERS or ss.page == "payees":
     ss.query_log = []  # the About page shows the queries of the last explorer render
 ss.setdefault("query_log", [])
 
@@ -578,6 +582,26 @@ with main:
                SUM(budget) FILTER (WHERE fiscal_year = :base)                     AS base_net
         FROM {VIEW} WHERE scenario = 'Budget' AND revenue_or_spending = :side AND fiscal_year IN (:yr, :base)""",
                      {"side": side, "yr": year, "base": base})
+    # vendor payments for the selection (spending pages; actual payments, not budget)
+    pay_on = HAS_PAY and side == "Spending" and all(c in PAY_COLS for c, _ in LV[:d])
+    pay_year = max(PAY_START, min(year, LAST_ACTUAL))
+    pay_base = max(PAY_START, min(base, pay_year - 1))
+    if pay_on and page in EXPLORERS + ["payees"]:
+        pw = [f"{LV[i][0]} = :p{i}" for i in range(d)] + (["fund_type = :fund"] if fund != "All funds" else [])
+        pp = {f"p{i}": path[i] for i in range(d)} | ({"fund": fund} if fund != "All funds" else {})
+        pw_sql = " AND ".join(pw) or "TRUE"
+        if page == "payees":
+            specs["payees"] = (f"""
+                SELECT vendor, bool_or(govt_unit) AS govt_unit, fiscal_year, SUM(paid) AS paid
+                FROM payments WHERE {pw_sql} GROUP BY vendor, fiscal_year""", pp)
+        else:
+            specs["payees"] = (f"""
+                SELECT vendor, bool_or(govt_unit) AS govt_unit,
+                       COALESCE(SUM(paid) FILTER (WHERE fiscal_year = :py), 0) AS now,
+                       COALESCE(SUM(paid) FILTER (WHERE fiscal_year = :pb), 0) AS base,
+                       COUNT(*) OVER () AS n_payees, SUM(SUM(paid) FILTER (WHERE fiscal_year = :py)) OVER () AS total
+                FROM payments WHERE {pw_sql} AND fiscal_year IN (:py, :pb)
+                GROUP BY 1 HAVING now <> 0 ORDER BY now DESC LIMIT 12""", {**pp, "py": pay_year, "pb": pay_base})
     if page == "items":
         specs["items"] = (f"""
             SELECT org_group, dept, program, bucket, character, object, sub_object, fund_type, fund,
@@ -614,7 +638,9 @@ with main:
                            AND fund_category <> 'Unspecified' AND bucket <> 'Reserves & Other'
                            AND fiscal_year BETWEEN :la - 2 AND :la GROUP BY ALL""", {"la": LAST_ACTUAL}),
         }
-    R = run_all(specs) if page != "about" else {}
+    if page == "payees":
+        specs = {k: v for k, v in specs.items() if k == "payees"}
+    R = run_all(specs) if page != "about" and specs else {}
 
     # ---- breadcrumb (full path; window may hide early levels)
     with st.container(horizontal=True, gap="small", vertical_alignment="center", wrap=True, key="crumbs"):
@@ -784,6 +810,33 @@ with main:
                     if m is not None:
                         set_path(exp_page, path + [m])
                         st.rerun()
+            # who was paid: top payees from the City's vendor payments
+            if "payees" in R and len(R["payees"]):
+                pv = R["payees"].assign(now=lambda x: x["now"] * F[pay_year], base=lambda x: x["base"] * F[pay_base])
+                tot, n_p = pv["total"].iloc[0] * F[pay_year], int(pv["n_payees"].iloc[0])
+                pv = pv.iloc[::-1]
+                unit, _ = unit_of(pv["now"])
+                st.markdown(f"<div class='colhead'>Who was paid, FY{pay_year} · top {len(pv)} of {n_p:,} payees · "
+                            f"{money(tot)} paid</div>", unsafe_allow_html=True)
+                fig = go.Figure(go.Bar(
+                    x=pv["now"] / unit, y=[short(v.title() if v.isupper() else v, 30) for v in pv["vendor"]],
+                    orientation="h", marker=dict(color=[BLUE_MID if g else BLUE for g in pv["govt_unit"]], cornerradius=3),
+                    text=[money(v) for v in pv["now"]], textposition="outside", cliponaxis=False,
+                    textfont=dict(color=INK2, size=10),
+                    hovertext=[f"<b>{v}</b><br>FY{pay_year}: {money(n)} ({n / tot:.1%} of payments)<br>"
+                               f"FY{pay_base}: {money(b)}" + ("<br>Government unit" if g else "")
+                               for v, n, b, g in zip(pv["vendor"], pv["now"], pv["base"], pv["govt_unit"])],
+                    hoverinfo="text"))
+                style(fig, 40 + 24 * len(pv))
+                fig.update_xaxes(range=[0, pv["now"].max() / unit * 1.35])
+                st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch",
+                                key=f"pay-{exp_page}-{'|'.join(path)}-{pay_year}-{fund}")
+                st.button("All payees ›", key="to-payees", on_click=goto_page, args=("payees",), type="tertiary")
+                if pay_year != year:
+                    st.caption(f"Payments shown for FY{pay_year}, the latest complete year "
+                               f"(payee detail starts FY{PAY_START}).")
+            elif HAS_PAY and side == "Spending" and not pay_on:
+                st.caption("Payee detail isn't available at this level.")
             notes = []
             if any(c in ("bucket", "character", "object", "sub_object") for c, _ in LV[: d + 1]) and base < 2019 <= year:
                 notes.append("Some names changed in FY2019; most are matched, a few older lines show separately.")
@@ -814,6 +867,38 @@ with main:
         st.caption(f"{len(det):,} {side.lower()} line items (largest 5,000) for the selection in "
                    f"“{spec['title']}”. Change the selection there; this table follows it.")
 
+    # ================================================================ payees
+    elif page == "payees":
+        sel_txt = " › ".join(path) if path else "all City spending"
+        if "payees" not in R or R["payees"].empty:
+            st.info("Payee detail covers spending only. Pick a spending selection in one of the spending views, "
+                    "then come back here.")
+        else:
+            pw_ = R["payees"].assign(paid=lambda x: x["paid"] * x["fiscal_year"].map(F).fillna(1.0))
+            wide = pw_.pivot_table(index=["vendor"], columns="fiscal_year", values="paid", aggfunc="sum").fillna(0.0)
+            gov = pw_.groupby("vendor")["govt_unit"].any()
+            yrs = [y for y in sorted(wide.columns) if y <= LAST_ACTUAL] or sorted(wide.columns)
+            wide = wide[yrs].sort_values(pay_year if pay_year in yrs else yrs[-1], ascending=False)
+            wide.columns = [f"FY{y}" for y in yrs]
+            wide.insert(0, "Government unit", gov.reindex(wide.index).map({True: "Yes", False: ""}))
+            wide = wide.reset_index().rename(columns={"vendor": "Payee"})
+            sc1, sc2 = st.columns([4, 1])
+            search = sc1.text_input("Filter payees", placeholder="Filter payees, e.g. Tenderloin, Kaiser, Shelter",
+                                    label_visibility="collapsed")
+            if search:
+                wide = wide[wide["Payee"].str.contains(search, case=False, na=False)]
+            sc2.download_button("Download CSV", wide.to_csv(index=False).encode(), width="stretch",
+                                file_name="sf_payees.csv")
+            mf = st.column_config.NumberColumn(format="$%,.0f")
+            st.dataframe(wide, width="stretch", height=640, hide_index=True,
+                         column_config={c: mf for c in wide.columns if c.startswith("FY")})
+            st.caption(f"{len(wide):,} payees for {sel_txt}"
+                       + (f" ({fund})" if fund != "All funds" else "")
+                       + f". Actual payments FY{PAY_START}–FY{LAST_ACTUAL} from the Controller's vendor payments "
+                         "(DataSF n9pm-xkyq). Payments between City departments (work orders) and payroll "
+                         "aren't vendor payments, so totals are lower than spending. Change the selection in "
+                         f"“{spec['title']}”; this table follows it.")
+
     # ================================================================ about / queries
     else:
         a1, a2 = st.columns([2, 3])
@@ -822,6 +907,9 @@ with main:
 **Source:** DataSF *Budget* (xdgd-c79v), adopted budget FY2010–FY2028, plus actuals.
 This public copy runs on a snapshot of that data (refreshed each budget cycle); the queries
 below run in DuckDB against it.
+
+**Who was paid** comes from the Controller's *Vendor Payments* (DataSF n9pm-xkyq), FY2019 onward:
+actual payments to vendors, nonprofits and other governments, matched to the same departments and accounts.
 """ if SNAPSHOT else """
 **Source:** DataSF *Budget* (xdgd-c79v), adopted budget FY2010–FY2028, in `workspace.sf_budget`.
 Every view queries the SQL warehouse live; repeats within 5 minutes reuse results.
