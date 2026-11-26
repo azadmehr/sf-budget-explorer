@@ -2,7 +2,7 @@
 
 An interactive look at San Francisco's city budget, FY2010–FY2028: what the City planned to spend (adopted budget), what it actually spent, and where the money comes from.
 
-**[Open the dashboard »](APP_URL)**
+**Live dashboard: coming soon.** In the meantime you can run it locally (see below).
 
 ## What you can do
 - **What's surprising**: cards flagging patterns found automatically. Examples: departments growing much faster than the city overall, lines that run over budget year after year, taxes that have stalled.
