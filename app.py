@@ -552,6 +552,12 @@ with main:
     last = min(d, len(LV) - 1)
     first = max(0, last - (N_COLS - 1))
     visible = list(range(first, last + 1))
+    pay_on = HAS_PAY and side == "Spending" and all(c in PAY_COLS for c, _ in LV[:d])
+    pay_year = max(PAY_START, min(year, LAST_ACTUAL))
+    pay_base = max(PAY_START, min(base, pay_year - 1))
+    pay_col = pay_on and d == len(LV) and page in EXPLORERS   # deepest level selected → "Paid to" column
+    if pay_col:
+        visible = visible[-(N_COLS - 1):]
 
     specs = {}
     for i in visible:
@@ -583,9 +589,6 @@ with main:
         FROM {VIEW} WHERE scenario = 'Budget' AND revenue_or_spending = :side AND fiscal_year IN (:yr, :base)""",
                      {"side": side, "yr": year, "base": base})
     # vendor payments for the selection (spending pages; actual payments, not budget)
-    pay_on = HAS_PAY and side == "Spending" and all(c in PAY_COLS for c, _ in LV[:d])
-    pay_year = max(PAY_START, min(year, LAST_ACTUAL))
-    pay_base = max(PAY_START, min(base, pay_year - 1))
     if pay_on and page in EXPLORERS + ["payees"]:
         pw = [f"{LV[i][0]} = :p{i}" for i in range(d)] + (["fund_type = :fund"] if fund != "All funds" else [])
         pp = {f"p{i}": path[i] for i in range(d)} | ({"fund": fund} if fund != "All funds" else {})
@@ -602,6 +605,13 @@ with main:
                        COUNT(*) OVER () AS n_payees, SUM(SUM(paid) FILTER (WHERE fiscal_year = :py)) OVER () AS total
                 FROM payments WHERE {pw_sql} AND fiscal_year IN (:py, :pb)
                 GROUP BY 1 HAVING now <> 0 ORDER BY now DESC LIMIT 12""", {**pp, "py": pay_year, "pb": pay_base})
+            if pay_col:
+                specs["paycol"] = (f"""
+                    SELECT vendor AS member, bool_or(govt_unit) AS govt_unit,
+                           COALESCE(SUM(paid) FILTER (WHERE fiscal_year = :py), 0) AS now,
+                           COALESCE(SUM(paid) FILTER (WHERE fiscal_year = :pb), 0) AS base
+                    FROM payments WHERE {pw_sql} AND fiscal_year IN (:py, :pb)
+                    GROUP BY 1 HAVING now <> 0 ORDER BY now DESC LIMIT 300""", {**pp, "py": pay_year, "pb": pay_base})
     if page == "items":
         specs["items"] = (f"""
             SELECT org_group, dept, program, bucket, character, object, sub_object, fund_type, fund,
@@ -662,9 +672,48 @@ with main:
     # ================================================================ explorer pages
     elif page in EXPLORERS:
         widths = []
-        for _ in visible:
+        for _ in visible + (["pay"] if pay_col else []):
             widths += [3.1, 0.18]
         cols = st.columns(widths[:-1] + [3.6], gap="small")
+
+        if pay_col:   # "Paid to" column: who received the money for the deepest selection
+            jp = len(visible)
+            cols[2 * jp - 1].markdown("<div class='arrow'>›</div>", unsafe_allow_html=True)
+            with cols[2 * jp]:
+                pdf = R.get("paycol", pd.DataFrame(columns=["member", "govt_unit", "now", "base"]))
+                pdf = pdf.assign(now=pdf["now"] * F[pay_year], base=pdf["base"] * F[pay_base])
+                st.markdown(f"<div class='colhead'>Paid to · {len(pdf)}{'+' if len(pdf) == 300 else ''} · FY{pay_year}</div>"
+                            f"<div class='colsub' title='{path[-1]}'>in {short(path[-1], 40)}</div>",
+                            unsafe_allow_html=True)
+                if pdf.empty:
+                    st.caption("No vendor payments recorded for this line. It may be paid through other City "
+                               "departments (work orders) or payroll, which aren't vendor payments.")
+                else:
+                    with st.container(height=COL_H, border=False):
+                        v = pdf.iloc[::-1]
+                        unit, _ = unit_of(v["now"])
+                        fig = go.Figure(go.Bar(
+                            x=v["now"] / unit, y=[short(m.title() if m.isupper() else m, 28) for m in v["member"]],
+                            orientation="h", customdata=[[m] for m in v["member"]],
+                            marker=dict(color=[BLUE_MID if g else BLUE for g in v["govt_unit"]], cornerradius=3),
+                            text=[money(n) for n in v["now"]], textposition="outside", cliponaxis=False,
+                            textfont=dict(color=INK2, size=10),
+                            hovertext=[f"<b>{m}</b><br>Paid FY{pay_year}: {money(n)}<br>FY{pay_base}: {money(b)}"
+                                       + ("<br>Government unit" if g else "") + "<br><i>Click for payment history</i>"
+                                       for m, n, b, g in zip(v["member"], v["now"], v["base"], v["govt_unit"])],
+                            hoverinfo="text"))
+                        style(fig, max(min(COL_H - 12, 46 * len(v) + 20), 26 * len(v) + 20))
+                        fig.update_xaxes(range=[0, v["now"].max() / unit * 1.45])
+                        ev = st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch",
+                                             key=f"pc-{exp_page}-{'|'.join(path)}-{pay_year}-{fund}",
+                                             on_select="rerun", selection_mode="points")
+                        m = clicked(ev)
+                        if m is not None:
+                            ss.payee_search = m
+                            goto_page("payees")
+                            st.rerun()
+                    if pay_year != year:
+                        st.caption(f"Actual payments in FY{pay_year}, the latest complete year.")
 
         for j, i in enumerate(visible):
             c = cols[2 * j]
@@ -692,7 +741,8 @@ with main:
                         textfont=dict(color=INK2, size=10),
                         hovertext=[f"<b>{m}</b><br>FY{year}: {money(n)}<br>FY{base}: {money(b)}"
                                    + (f"<br>Change: {x:+.0%}" if x is not None else "") + f[1]
-                                   + ("" if i == len(LV) - 1 else "<br><i>Click to drill down</i>")
+                                   + ("<br><i>Click to see who was paid</i>" if i == len(LV) - 1 and pay_on
+                                      and side == "Spending" else "" if i == len(LV) - 1 else "<br><i>Click to drill down</i>")
                                    for m, n, b, x, f in zip(v["member"], v["now"], v["base"], chg, flags)],
                         hoverinfo="text"))
                     style(fig, max(min(COL_H - 12, 46 * len(v) + 20), 26 * len(v) + 20))
@@ -884,7 +934,7 @@ with main:
             wide = wide.reset_index().rename(columns={"vendor": "Payee"})
             sc1, sc2 = st.columns([4, 1])
             search = sc1.text_input("Filter payees", placeholder="Filter payees, e.g. Tenderloin, Kaiser, Shelter",
-                                    label_visibility="collapsed")
+                                    key="payee_search", label_visibility="collapsed")
             if search:
                 wide = wide[wide["Payee"].str.contains(search, case=False, na=False)]
             sc2.download_button("Download CSV", wide.to_csv(index=False).encode(), width="stretch",
