@@ -1,0 +1,845 @@
+"""SF Budget Explorer — Databricks App (Streamlit), live queries, column-browser drill-down.
+
+Layout (one screen, minimal vertical scroll):
+  [icon rail: pages] | [level column] → [level column] → [level column] | [detail panel]
+Click a member in any column → the column to its right shows its breakdown; the window slides
+right as you go deeper (full path in the breadcrumb, click any step to go back).
+Each page is a different hierarchy over the same data. Every render runs its queries in
+parallel against the SQL warehouse (no bulk load); identical queries are reused for CACHE_TTL.
+"""
+import os
+import queue
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+import re
+
+st.set_page_config(page_title="SF Budget Explorer", page_icon="📊", layout="wide",
+                   initial_sidebar_state="collapsed")
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+SNAPSHOT = os.path.exists(os.path.join(DATA_DIR, "v_app.parquet"))   # public copy: local Parquet + DuckDB
+VIEW = "v_app" if SNAPSHOT else "workspace.sf_budget.v_app"
+ADJ_TABLE = "dim_year_adj" if SNAPSHOT else "workspace.sf_budget.dim_year_adj"
+FEEDBACK_URL = os.environ.get("FEEDBACK_URL", "")
+WAREHOUSE_ID = os.environ.get("DATABRICKS_WAREHOUSE_ID", "3fadcb038eb8597b")
+CACHE_TTL = 300
+BUCKET_EX = {"Spending": "bucket <> 'Transfers (net)'", "Revenue": "bucket <> 'Transfers & Recoveries (net)'"}
+EXCLUDE = {k: f"scenario = 'Budget' AND {v}" for k, v in BUCKET_EX.items()}   # budget views
+NUMERIC = {"budget", "base", "now", "total", "gf", "labor", "now_d", "base_d", "now_net", "base_net",
+           "bud_op", "act_op", "act_all", "bud", "act"}
+OPS = "is_annual_operating"   # scope where a year's adopted budget and that year's actuals are comparable
+N_COLS = 3          # level columns visible at once
+COL_H = 600         # px; each column scrolls internally beyond this
+
+BLUE, BLUE_LIGHT, BLUE_MID = "#2a78d6", "#b7d3f6", "#5598e7"
+UP, DOWN = "#2a78d6", "#e34948"
+INK, INK2, GRID = "#0b0b0b", "#52514e", "#e6e5e0"
+PLOTLY_CONFIG = {"displayModeBar": False}
+
+ORG = [("org_group", "Service area"), ("dept", "Department")]
+PAGES = {
+    "spend_org": dict(icon=":material/apartment:", title="Spending by organization", side="Spending",
+                      levels=ORG + [("bucket", "Category"), ("character", "Type"), ("object", "Object"),
+                                    ("sub_object", "Sub-object")]),
+    "spend_type": dict(icon=":material/shopping_cart:", title="Spending by type", side="Spending",
+                       levels=[("bucket", "Category"), ("character", "Type"), ("object", "Object"),
+                               ("sub_object", "Sub-object"), ("dept", "Department")]),
+    "rev_src": dict(icon=":material/account_balance:", title="Revenue by source", side="Revenue",
+                    levels=[("bucket", "Category"), ("character", "Source"), ("object", "Object"),
+                            ("sub_object", "Sub-object"), ("dept", "Department")]),
+    "rev_org": dict(icon=":material/domain:", title="Revenue by organization", side="Revenue",
+                    levels=ORG + [("bucket", "Category"), ("character", "Source"), ("object", "Object"),
+                                  ("sub_object", "Sub-object")]),
+    "funds": dict(icon=":material/savings:", title="Funds", side="Spending",
+                  levels=[("fund_type", "Fund type"), ("fund", "Fund"), ("dept", "Department"),
+                          ("bucket", "Category"), ("character", "Type")]),
+    "items": dict(icon=":material/table_rows:", title="Line items for the current selection"),
+    "about": dict(icon=":material/info:", title="About the data & queries"),
+}
+PAGES = {"insights": dict(icon=":material/lightbulb:", title="What's surprising"), **PAGES}
+EXPLORERS = [p for p in PAGES if "levels" in PAGES[p]]
+INSIGHT_BASE = 2019   # first year of the current chart of accounts → object names comparable from here
+STABLE_COLS = {"org_group", "dept", "bucket", "fund_type"}  # names comparable across the FY2019 migration
+
+
+# ---------------------------------------------------------------- live query layer
+@st.cache_resource
+def _cfg():
+    from databricks.sdk.core import Config
+    return Config()
+
+
+@st.cache_resource
+def _duck():
+    import duckdb
+    con = duckdb.connect()
+    for t in ("v_app", "dim_year_adj"):
+        con.execute(f"CREATE TABLE {t} AS SELECT * FROM read_parquet('{os.path.join(DATA_DIR, t + '.parquet')}')")
+    return con
+
+
+@st.cache_resource
+def _pool():
+    return queue.LifoQueue()
+
+
+@st.cache_resource
+def _cache():
+    return {}
+
+
+def _connect():
+    from databricks import sql
+    cfg = _cfg()
+    return sql.connect(server_hostname=cfg.host, http_path=f"/sql/1.0/warehouses/{WAREHOUSE_ID}",
+                       credentials_provider=lambda: cfg.authenticate)
+
+
+def _exec(stmt, params):
+    """Thread-safe (no Streamlit calls). Returns (df, seconds, from_cache)."""
+    key = (stmt, tuple(sorted(params.items())))
+    cache = _cache()
+    hit = cache.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return hit[1], hit[2], True
+    if SNAPSHOT:   # DuckDB uses $name params; cursor() gives each thread its own connection
+        t0 = time.perf_counter()
+        cur = _duck().cursor()
+        try:
+            df = cur.execute(re.sub(r"(?<![:\w]):(\w+)", r"$\1", stmt),
+                             {k: v for k, v in params.items() if ":" + k in stmt}).df()
+        finally:
+            cur.close()
+        secs = time.perf_counter() - t0
+    for attempt in range(0 if SNAPSHOT else 2):
+        try:
+            conn = _pool().get_nowait()
+        except queue.Empty:
+            conn = _connect()
+        try:
+            t0 = time.perf_counter()
+            with conn.cursor() as cur:
+                cur.execute(stmt, parameters=params)
+                df = cur.fetchall_arrow().to_pandas()
+            secs = time.perf_counter() - t0
+            _pool().put(conn)
+            break
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if attempt:
+                raise
+    for c in df.columns:
+        if c in NUMERIC:
+            df[c] = df[c].astype(float)
+    if len(cache) > 400:
+        for k in sorted(cache, key=lambda k: cache[k][0])[:200]:
+            cache.pop(k, None)
+    cache[key] = (time.time(), df, secs)
+    return df, secs, False
+
+
+def run_all(specs):
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {n: ex.submit(_exec, s, p) for n, (s, p) in specs.items()}
+        out = {}
+        for n, f in futs.items():
+            df, secs, cached = f.result()
+            out[n] = df.copy()
+            ss.query_log.append((n, specs[n][0].strip(), specs[n][1], secs, cached))
+    return out
+
+
+# ---------------------------------------------------------------- state
+ss = st.session_state
+ss.setdefault("page", "insights")
+ss.setdefault("last_explorer", "spend_org")
+ss.setdefault("paths", {p: [] for p in EXPLORERS})
+if "pending" in ss:
+    pg, new_path = ss.pop("pending")
+    ss.paths = {**ss.paths, pg: new_path}
+if ss.page in EXPLORERS:
+    ss.query_log = []  # the About page shows the queries of the last explorer render
+ss.setdefault("query_log", [])
+
+
+def set_path(page, path):
+    ss.pending = (page, list(path))
+
+
+def goto_page(p):
+    ss.page = p
+    if p in EXPLORERS:
+        ss.last_explorer = p
+
+
+# ---------------------------------------------------------------- styles (compact, one screen)
+st.markdown(f"""<style>
+.block-container {{padding: 0.8rem 3rem 0.4rem 0.6rem; max-width: 100%;}}
+header[data-testid="stHeader"] {{height: 0; background: transparent;}}
+h1, h2, h3 {{margin: 0 !important; padding: 0 !important;}}
+div[data-testid="stVerticalBlock"] {{gap: 0.45rem;}}
+div[data-testid="stMetric"] {{background:#f3f2ef; border-radius:8px; padding:.35rem .6rem;}}
+div[data-testid="stMetricValue"] {{font-size: 1.25rem;}}
+div[data-testid="stMetricLabel"] p {{font-size: .78rem;}}
+.st-key-rail button {{width: 44px; height: 44px; padding: 0; border-radius: 10px;}}
+.st-key-rail {{gap: .35rem; padding-top: .2rem;}}
+.colhead {{font-size:.72rem; letter-spacing:.05em; text-transform:uppercase; color:{INK2}; margin-bottom:-.3rem;}}
+.colsub {{font-size:.82rem; color:{INK}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}}
+.st-key-crumbs button {{padding: .05rem .55rem; min-height: 0; border-radius: 999px; font-size:.82rem;}}
+.arrow {{color:{INK2}; font-size:1.4rem; text-align:center; padding-top:16rem;}}
+</style>""", unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------- formatting
+def unit_of(vals):
+    m = max([abs(float(v)) for v in vals] + [0])
+    return (1e9, "B") if m >= 1e9 else (1e6, "M") if m >= 1e6 else (1e3, "K") if m >= 1e3 else (1, "")
+
+
+def money(x):
+    if abs(x) < 1e3:
+        return f"{'-' if x < 0 else ''}${abs(x):,.0f}"
+    unit = 1e9 if abs(x) >= 1e9 else 1e6 if abs(x) >= 1e6 else 1e3
+    sfx = {1e9: "B", 1e6: "M", 1e3: "K"}[unit]
+    dec = 2 if unit == 1e9 else (1 if abs(x) < 100 * unit else 0)
+    return f"{'-' if x < 0 else ''}${abs(x) / unit:,.{dec}f}{sfx}"
+
+
+def short(s, n=30):
+    s = str(s)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def style(fig, height):
+    fig.update_layout(height=height, margin=dict(l=4, r=4, t=4, b=4), showlegend=False,
+                      plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                      font=dict(color=INK, size=11), hoverlabel=dict(bgcolor="white", font_color=INK),
+                      bargap=0.28)
+    fig.update_xaxes(showgrid=False, zeroline=False, showticklabels=False, title=None)
+    fig.update_yaxes(showgrid=False, tickfont=dict(color=INK), title=None, automargin=True)
+    return fig
+
+
+def clicked(event):
+    try:
+        pts = event.selection.points
+    except AttributeError:
+        pts = (event or {}).get("selection", {}).get("points", [])
+    if not pts:
+        return None
+    cd = pts[0].get("customdata")
+    if cd is not None and len(cd):
+        return cd[0] if isinstance(cd, (list, tuple)) else cd
+    return None
+
+
+# ---------------------------------------------------------------- outliers & insights
+def outlier_flags(v, col, base):
+    """(' ▲'|' ▼'|'', hover note) per member: growth far above/below its siblings' combined growth.
+    Only where names are comparable across years (stable columns, or base ≥ FY2019)."""
+    out = [("", "")] * len(v)
+    if col not in STABLE_COLS and base < INSIGHT_BASE:
+        return out
+    tb, tn = v["base"].sum(), v["now"].sum()
+    if tb <= 0:
+        return out
+    pg = tn / tb - 1
+    floor = max(1e6, 0.02 * tb)
+    res = []
+    for n, b in zip(v["now"], v["base"]):
+        if b < floor:
+            res.append(("", ""))
+            continue
+        g = n / b - 1
+        if g - pg >= max(0.5, abs(pg)):
+            res.append((" ▲", f"<br><b>▲ Outpacing</b>: {g:+.0%} vs {pg:+.0%} for this level overall"))
+        elif g - pg <= -0.35:
+            res.append((" ▼", f"<br><b>▼ Lagging</b>: {g:+.0%} vs {pg:+.0%} for this level overall"))
+        else:
+            res.append(("", ""))
+    return res
+
+
+def open_target(page, path):
+    ss.page = page
+    ss.last_explorer = page
+    ss.pending = (page, list(path))
+
+
+def _wide(df, keys):
+    return df.pivot_table(index=keys, columns="fiscal_year", values="budget", aggfunc="sum", fill_value=0.0)
+
+
+def find_insights(R, Y, F, B=INSIGHT_BASE):
+    """Rule-based surprise detectors over live query results. Each returns at most one card."""
+    cards, used = [], set()
+
+    def add(kind, icon, title, big, detail, series, target, marks=(), overlay=None):
+        key = (target[0], tuple(target[1]))
+        if key in used:
+            return
+        used.add(key)
+        cards.append(dict(kind=kind, icon=icon, title=title, big=big, detail=detail, series=series,
+                          target=target, marks=marks, overlay=overlay))
+
+    fs = pd.Series(F)
+    T = lambda x: x * F[LAST_ACTUAL]   # thresholds in the selected dollar basis
+
+    def W(name, keys):   # wide by year, in the selected dollar basis
+        w = _wide(R[name], keys)
+        return w.mul(fs.reindex(w.columns).fillna(1.0), axis=1)
+
+    Wd = W("i_dept", ["org_group", "dept"])
+    Wr = W("i_rev", ["bucket", "character", "object"])
+    Wc = W("i_deptcat", ["org_group", "dept", "bucket"])
+    Wo = W("i_deptobj", ["org_group", "dept", "bucket", "character", "object"])
+    Ws = W("i_spobj", ["bucket", "character", "object"])
+
+    # ---- budget vs actual (last three closed fiscal years)
+    LA = LAST_ACTUAL
+    yrs3 = [LA - 2, LA - 1, LA]
+
+    def bva(name, keys):
+        df = R[name].fillna(0.0)
+        df = df.assign(bud=df["bud"] * df["fiscal_year"].map(F), act=df["act"] * df["fiscal_year"].map(F))
+        b = df.pivot_table(index=keys, columns="fiscal_year", values="bud", aggfunc="sum", fill_value=0.0).reindex(columns=yrs3, fill_value=0.0)
+        a = df.pivot_table(index=keys, columns="fiscal_year", values="act", aggfunc="sum", fill_value=0.0).reindex(columns=yrs3, fill_value=0.0)
+        return b, a.reindex(b.index, fill_value=0.0)
+
+    # chronically over budget: actual ≥ 30% and ≥ $5M (nominal-equivalent) over the adopted budget, 3 years running
+    bo, ao = bva("i_bva", ["org_group", "dept", "bucket", "character", "object"])
+    over = ao - bo
+    floor = 5e6 * F[LA]
+    mask = ((ao >= 1.3 * bo) & (over >= floor) & (bo > 0)).all(axis=1)
+    seen_depts = set()
+    for k in over[mask].sum(axis=1).sort_values(ascending=False).index if mask.any() else []:
+        if k[1] in seen_depts:
+            continue
+        seen_depts.add(k[1])
+        add("Chronically over budget", "🔥", f"{k[1]}: {k[4]} over budget {len(yrs3)} years running",
+            f"+{money(over.loc[k].sum())}",
+            f"FY{LA}: budgeted {money(bo.loc[k, LA])}, spent {money(ao.loc[k, LA])} "
+            f"({ao.loc[k, LA] / bo.loc[k, LA]:.1f}x)", ao.loc[k], ("spend_org", list(k)), overlay=bo.loc[k])
+        if len(seen_depts) == 2:
+            break
+    # budgeted but not spent: department actual ≤ 85% of budget, 3 years running, budget ≥ $100M
+    bu, au = bva("i_under", ["org_group", "dept"])
+    mask = ((au <= 0.85 * bu) & (bu >= 100e6 * F[LA])).all(axis=1)
+    if mask.any():
+        k = (bu - au)[mask].sum(axis=1).idxmax()
+        add("Budgeted but not spent", "🧊", f"{k[1]} spent {au.loc[k].sum() / bu.loc[k].sum():.0%} of budget",
+            f"-{money((bu - au).loc[k].sum())}",
+            f"unspent over FY{LA - 2}–FY{LA}; FY{LA}: {money(au.loc[k, LA])} of {money(bu.loc[k, LA])} "
+            "(multi-year funds can carry over)", au.loc[k], ("spend_org", list(k)), overlay=bu.loc[k])
+    yrs = list(Wd.columns)
+    nxt = Y + 1 if Y + 1 in yrs else None
+    city = Wd.sum()
+    gc = city[Y] / city[B] - 1
+
+    # 1 / 2 — departments outpacing / lagging the city
+    big = Wd[Wd[B] >= T(50e6)]
+    g = big[Y] / big[B] - 1
+    if len(g):
+        k = g.idxmax()
+        if g[k] > 2 * gc:
+            add("Outpacing the city", "🚀", f"{k[1]} grew {g[k]:+.0%}", f"{g[k]:+.0%}",
+                f"vs {gc:+.0%} citywide · {money(big.loc[k, B])} → {money(big.loc[k, Y])}",
+                Wd.loc[k], ("spend_org", list(k)))
+        k = g.idxmin()
+        if g[k] < gc / 2:
+            add("Falling behind", "🐢", f"{k[1]}: {g[k]:+.0%}", f"{g[k]:+.0%}",
+                f"vs {gc:+.0%} citywide · {money(big.loc[k, B])} → {money(big.loc[k, Y])}",
+                Wd.loc[k], ("spend_org", list(k)))
+
+    econ = Wr[~Wr.index.get_level_values(0).isin(["Fund Balance", "Other"])]
+    # 3 — revenue surge
+    s3 = econ[(econ[Y] >= T(200e6)) & (econ[B] > 0)]
+    if len(s3):
+        r = s3[Y] / s3[B]
+        k = r.idxmax()
+        if r[k] >= 1.75:
+            add("Revenue surge", "📈", f"{k[2]} is up {r[k]:.1f}x", f"{r[k]:.1f}x",
+                f"{money(s3.loc[k, B])} in FY{B} → {money(s3.loc[k, Y])} in FY{Y}", Wr.loc[k],
+                ("rev_src", list(k)))
+    # 4 — stalled after growing
+    if Y - 4 > B:
+        s4 = econ[(econ[Y] >= T(500e6)) & econ.index.get_level_values(0).isin(["Local Taxes", "Intergovernmental"])]
+        last4 = s4[Y] / s4[Y - 4] - 1
+        early = s4[Y - 4] / s4[B] - 1
+        c4 = s4[(last4.abs() <= 0.05) & (early >= 0.15)]
+        if len(c4):
+            k = c4[Y].idxmax()
+            add("Tax revenue stalled", "⏸", f"{k[2]} has stopped growing", f"{last4[k]:+.0%}",
+                f"since FY{Y - 4} (it grew {early[k]:+.0%} FY{B}–FY{Y - 4}) · {money(s4.loc[k, Y])}",
+                Wr.loc[k], ("rev_src", list(k)), marks=(Y - 4,))
+    # 5 — not recovered to pre-pandemic level
+    s5 = econ[(econ[B] >= T(100e6)) & (econ[Y] < econ[B] * 0.97) & (econ[Y] >= econ[B] * 0.5)]  # skip phased-out lines
+    if len(s5):
+        k = (s5[B] - s5[Y]).idxmax()
+        add("Not recovered", "↩", f"{k[2]} is still below FY{B}", f"{s5.loc[k, Y] / s5.loc[k, B] - 1:+.0%}",
+            f"{money(s5.loc[k, B])} in FY{B} → {money(s5.loc[k, Y])} in FY{Y}", Wr.loc[k], ("rev_src", list(k)))
+    # 6 — reversal: budgeted to fall next year after growing
+    for W6, pg6, kind6 in ((econ, "rev_src", "Revenue turning down"), (Ws, "spend_type", "Spending cut ahead")):
+        if not nxt or Y - 3 not in W6.columns:
+            continue
+        s6 = W6[(W6[Y] >= T(300e6)) & (W6[Y] > W6[Y - 3])]
+        s6 = s6[(s6[nxt] - s6[Y]) / s6[Y] <= -0.04]
+        if len(s6):
+            k = (s6[nxt] - s6[Y]).idxmin()
+            row = s6.loc[k]
+            add(kind6, "📉", f"{k[2]} is budgeted to fall in FY{nxt}", money(row[nxt] - row[Y]),
+                f"{money(row[Y])} → {money(row[nxt])} after rising {row[Y] / row[Y - 3] - 1:+.0%} over 3 years",
+                row, (pg6, list(k)), marks=(nxt,))
+    # debt service vs capital (citywide)
+    cat = Ws.groupby(level=0).sum()
+    if {"Debt Service", "Capital"} <= set(cat.index):
+        last = nxt or Y
+        dg = cat.loc["Debt Service", last] / cat.loc["Debt Service", B] - 1
+        cg = cat.loc["Capital", last] / cat.loc["Capital", B] - 1
+        if dg - cg >= 0.4:
+            add("Debt crowding capital", "🧱", f"Debt service {dg:+.0%}, capital {cg:+.0%}", money(cat.loc["Debt Service", last]),
+                f"debt service FY{last} vs capital {money(cat.loc['Capital', last])} (FY{B}: {money(cat.loc['Debt Service', B])} vs "
+                f"{money(cat.loc['Capital', B])})", cat.loc["Debt Service"], ("spend_type", ["Debt Service"]), marks=(last,))
+    # 7 — leaning on reserves (prior-year fund balance used to balance the budget)
+    fb = Wr[Wr.index.get_level_values(0) == "Fund Balance"].sum()
+    last = nxt or Y
+    if fb.get(B, 0) > 0 and fb[last] >= 1.5 * fb[B]:
+        add("Leaning on reserves", "🏦", f"Use of savings: {fb[last] / fb[B]:.1f}x FY{B}", money(fb[last]),
+            f"prior-year fund balance used to balance FY{last} (vs {money(fb[B])} in FY{B})", fb,
+            ("rev_src", ["Fund Balance"]), marks=(last,))
+    # 8 — fastest-growing cost line within a department (category level)
+    first_dept = cards[0]["target"][1][1] if cards and cards[0]["target"][0] == "spend_org" else None
+    s8 = Wc[(Wc[Y] >= T(150e6)) & (Wc[B] > 0)]
+    if first_dept:
+        s8 = s8[s8.index.get_level_values(1) != first_dept]
+    if len(s8):
+        r = s8[Y] / s8[B]
+        k = r.idxmax()
+        add("Fastest-growing cost", "🏗",
+            f"{k[1]}: {k[2]} {r[k]:.1f}x", f"{r[k]:.1f}x",
+            f"{money(s8.loc[k, B])} → {money(s8.loc[k, Y])}" + (f" · FY{nxt}: {money(s8.loc[k, nxt])}" if nxt else ""),
+            Wc.loc[k], ("spend_org", list(k)))
+    # 9 — line item growing fastest (department × object)
+    s9 = Wo[(Wo[Y] >= T(40e6)) & (Wo[B] >= T(10e6))]
+    if first_dept:
+        s9 = s9[s9.index.get_level_values(1) != first_dept]
+    if len(s9):
+        r = s9[Y] / s9[B]
+        k = r.idxmax()
+        add("Line item to watch", "🔎", f"{k[1]}: {k[4]} {r[k]:.1f}x", f"{r[k]:.1f}x",
+            f"{money(s9.loc[k, B])} → {money(s9.loc[k, Y])} budgeted", Wo.loc[k], ("spend_org", list(k)))
+    order = ["Outpacing the city", "Chronically over budget", "Budgeted but not spent", "Revenue surge", "Revenue turning down", "Tax revenue stalled", "Not recovered",
+             "Debt crowding capital", "Line item to watch", "Leaning on reserves", "Falling behind",
+             "Fastest-growing cost", "Spending cut ahead"]
+    cards.sort(key=lambda c: order.index(c["kind"]) if c["kind"] in order else 99)
+    return cards[:10]
+
+
+def render_insights(R, Y, F):
+    cards = find_insights(R, Y, F)
+    if not cards:
+        st.info("No standout patterns for this year.")
+        return
+    for row in range(0, len(cards), 5):
+        cols = st.columns(5, gap="small")
+        for c, card in zip(cols, cards[row:row + 5]):
+            with c, st.container(border=True, height=318):
+                st.markdown(f"<div class='colhead'>{card['icon']} {card['kind']}</div>"
+                            f"<div style='font-weight:600;font-size:.95rem;line-height:1.2;height:2.4em;"
+                            f"overflow:hidden'>{card['title']}</div>"
+                            f"<div style='font-size:1.6rem;font-weight:600;margin-top:.1rem'>{card['big']}</div>"
+                            f"<div style='font-size:.78rem;color:{INK2};height:2.3em;overflow:hidden'>{card['detail']}</div>",
+                            unsafe_allow_html=True)
+                sr = card["series"].astype(float)
+                sr = sr[sr.index >= (INSIGHT_BASE if card["target"][0] in ("rev_src", "spend_type")
+                                     or len(card["target"][1]) > 3 else YEARS[0])]
+                hl = {INSIGHT_BASE, Y, *card["marks"]}
+                ov = card.get("overlay")
+                unit, sfx = unit_of(list(sr.values) + ([] if ov is None else list(ov.values)))
+                is_bva = ov is not None
+                fig = go.Figure(go.Bar(
+                    x=sr.index, y=sr.values / unit, name="Actual" if is_bva else "Budget",
+                    marker=dict(color=[BLUE if is_bva else DOWN if (x in card["marks"] and x > Y) else BLUE if x in hl
+                                       else BLUE_LIGHT for x in sr.index], cornerradius=2),
+                    hovertemplate="FY%{x} " + ("actual" if is_bva else "budget") + ": $%{y:,.2f}" + sfx + "<extra></extra>"))
+                if is_bva:
+                    fig.add_trace(go.Scatter(x=ov.index, y=ov.values / unit, mode="markers", name="Adopted",
+                                             marker=dict(color=INK, size=9, symbol="line-ew-open", line=dict(width=3)),
+                                             hovertemplate="FY%{x} adopted: $%{y:,.2f}" + sfx + "<extra></extra>"))
+                style(fig, 92)
+                fig.update_xaxes(showticklabels=True, tickfont=dict(color=INK2, size=9),
+                                 dtick=1 if len(sr) <= 4 else 2 if len(sr) < 12 else 4)
+                st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch",
+                                key=f"ins-{row}-{card['kind']}-{card['title'][:40]}-{Y}")
+                st.button("Explore ›", key=f"go-{row}-{card['kind']}-{card['title'][:40]}", width="stretch",
+                          on_click=open_target, args=card["target"])
+
+
+# ---------------------------------------------------------------- layout: rail + main
+rail, main = st.columns([0.045, 0.955], gap="small")
+with rail, st.container(key="rail"):
+    for p, spec in PAGES.items():
+        st.button(spec["icon"], key=f"nav-{p}", help=spec["title"], on_click=goto_page, args=(p,),
+                  type="primary" if ss.page == p else "secondary")
+
+YEARS = _exec(f"SELECT DISTINCT fiscal_year FROM {VIEW} WHERE scenario = 'Budget' ORDER BY 1", {})[0]["fiscal_year"].astype(int).tolist()
+ADJ = _exec(f"SELECT * FROM {ADJ_TABLE} ORDER BY 1", {})[0].set_index("fiscal_year")
+LAST_ACTUAL = int(_exec(f"""
+    SELECT max(fiscal_year) AS y FROM (
+      SELECT fiscal_year, SUM(budget) FILTER (WHERE scenario = 'Actual') AS a, SUM(budget) FILTER (WHERE scenario = 'Budget') AS b
+      FROM {VIEW} WHERE revenue_or_spending = 'Spending' AND {OPS} GROUP BY 1) WHERE a >= 0.9 * b""", {})[0]["y"].iloc[0])
+FUND_TYPES = _exec(f"""SELECT fund_type FROM {VIEW} WHERE revenue_or_spending='Spending' AND {EXCLUDE['Spending']}
+                       GROUP BY 1 HAVING SUM(budget) > 1e6 ORDER BY SUM(budget) DESC""", {})[0]["fund_type"].tolist()
+
+with main:
+    # ---- top bar: page title + report controls in one row
+    page = ss.page
+    exp_page = page if page in EXPLORERS else ss.last_explorer
+    spec = PAGES[exp_page]
+    t1, t2, t3, t4, t5 = st.columns([2.7, 2.8, 1.0, 1.7, 2.5])
+    t1.markdown(f"### {PAGES[page]['title']}")
+    ss.setdefault("dollars", "Nominal $")
+    t5.segmented_control("Dollars", ["Nominal $", f"FY{LAST_ACTUAL} $", "$ / resident"], key="dollars",
+                         label_visibility="collapsed",
+                         help=f"Nominal, inflation-adjusted to FY{LAST_ACTUAL} dollars (Bay Area CPI), or inflation-adjusted "
+                              "per resident (SF population). FY2027–28 use assumed 3% inflation and flat population.")
+    dollars = ss.dollars or "Nominal $"
+    RB = LAST_ACTUAL
+    F = {int(y): (1.0 if dollars == "Nominal $" else ADJ.loc[RB, "cpi_fy"] / r.cpi_fy
+                  / (1.0 if dollars != "$ / resident" else r.population)) for y, r in ADJ.iterrows()}
+    t1.caption("SF adopted budget & actuals · " + ("DataSF snapshot" if SNAPSHOT else "live from Databricks SQL")
+               + (f" · [Questions or ideas?]({FEEDBACK_URL})" if FEEDBACK_URL else "")
+               + ("" if dollars == "Nominal $" else f" · {dollars} (inflation-adjusted)"))
+    year = t2.select_slider("Fiscal year", YEARS, value=2027 if 2027 in YEARS else YEARS[-1],
+                            label_visibility="collapsed")
+    base_opts = [y for y in YEARS if y < year] or [year]
+    base = t3.selectbox("vs", base_opts, index=0, label_visibility="collapsed",
+                        format_func=lambda y: f"vs FY{y}", disabled=page == "insights",
+                        help="Insights always compare against FY2019" if page == "insights" else None)
+    fund_options = ["All funds"] + FUND_TYPES
+    fund = t4.selectbox("Fund type", fund_options, key="fund", label_visibility="collapsed",
+                        disabled=exp_page == "funds" or page == "insights", help="Report filter: limit every view to one fund type")
+    if exp_page == "funds":
+        fund = "All funds"
+
+    side, LV = spec["side"], spec["levels"]
+    path = ss.paths[exp_page]
+
+    def where_for(prefix_len, budget_only=True):
+        cl = ["revenue_or_spending = :side", EXCLUDE[side] if budget_only else BUCKET_EX[side]]
+        pr = {"side": side}
+        for i in range(prefix_len):
+            cl.append(f"{LV[i][0]} = :p{i}")
+            pr[f"p{i}"] = path[i]
+        if fund != "All funds":
+            cl.append("fund_type = :fund")
+            pr["fund"] = fund
+        return " AND ".join(cl), pr
+
+    # Visible level window: the deepest N_COLS levels ending at the children of the selection.
+    d = len(path)
+    last = min(d, len(LV) - 1)
+    first = max(0, last - (N_COLS - 1))
+    visible = list(range(first, last + 1))
+
+    specs = {}
+    for i in visible:
+        w, p = where_for(i)
+        specs[f"col{i}"] = (f"""
+            SELECT {LV[i][0]} AS member,
+                   COALESCE(SUM(budget) FILTER (WHERE fiscal_year = :yr), 0)   AS now,
+                   COALESCE(SUM(budget) FILTER (WHERE fiscal_year = :base), 0) AS base
+            FROM {VIEW} WHERE {w} AND fiscal_year IN (:yr, :base)
+            GROUP BY 1 HAVING now <> 0 OR base <> 0""", {**p, "yr": year, "base": base})
+    w_node, p_node = where_for(d)
+    specs["node"] = (f"""
+        SELECT fiscal_year, SUM(budget) AS total,
+               SUM(budget) FILTER (WHERE fund_type = 'General Fund') AS gf,
+               SUM(budget) FILTER (WHERE bucket LIKE 'Labor%')       AS labor
+        FROM {VIEW} WHERE {w_node} GROUP BY 1""", p_node)
+    w_na, p_na = where_for(d, budget_only=False)
+    specs["node_act"] = (f"""
+        SELECT fiscal_year,
+               SUM(budget) FILTER (WHERE scenario = 'Budget' AND {OPS})                     AS bud_op,
+               SUM(budget) FILTER (WHERE scenario = 'Actual' AND {OPS})                     AS act_op,
+               SUM(budget) FILTER (WHERE scenario = 'Actual' AND fund_category <> 'Unspecified') AS act_all
+        FROM {VIEW} WHERE {w_na} AND fiscal_year <= :la GROUP BY 1""", {**p_na, "la": LAST_ACTUAL})
+    w_city, p_city = where_for(0)
+    specs["city"] = (f"""
+        SELECT SUM(budget) FILTER (WHERE fiscal_year = :yr AND {EXCLUDE[side]})   AS now_d,
+               SUM(budget) FILTER (WHERE fiscal_year = :yr)                       AS now_net,
+               SUM(budget) FILTER (WHERE fiscal_year = :base)                     AS base_net
+        FROM {VIEW} WHERE scenario = 'Budget' AND revenue_or_spending = :side AND fiscal_year IN (:yr, :base)""",
+                     {"side": side, "yr": year, "base": base})
+    if page == "items":
+        specs["items"] = (f"""
+            SELECT org_group, dept, program, bucket, character, object, sub_object, fund_type, fund,
+                   COALESCE(SUM(budget) FILTER (WHERE fiscal_year = :base), 0) AS base,
+                   COALESCE(SUM(budget) FILTER (WHERE fiscal_year = :yr), 0)   AS now
+            FROM {VIEW} WHERE {w_node} AND fiscal_year IN (:yr, :base)
+            GROUP BY ALL HAVING base <> 0 OR now <> 0 ORDER BY abs(now) DESC LIMIT 5000""",
+                          {**p_node, "yr": year, "base": base})
+    if page == "insights":
+        SP = f"revenue_or_spending = 'Spending' AND {EXCLUDE['Spending']} AND bucket <> 'Reserves & Other'"
+        RV = f"revenue_or_spending = 'Revenue' AND {EXCLUDE['Revenue']}"
+        specs = {
+            "i_dept": (f"SELECT org_group, dept, fiscal_year, SUM(budget) AS budget FROM {VIEW} WHERE {SP} GROUP BY ALL", {}),
+            "i_deptcat": (f"SELECT org_group, dept, bucket, fiscal_year, SUM(budget) AS budget FROM {VIEW} "
+                          f"WHERE {SP} GROUP BY ALL", {}),
+            "i_rev": (f"SELECT bucket, character, object, fiscal_year, SUM(budget) AS budget FROM {VIEW} "
+                      f"WHERE {RV} GROUP BY ALL", {}),
+            "i_spobj": (f"SELECT bucket, character, object, fiscal_year, SUM(budget) AS budget FROM {VIEW} "
+                        f"WHERE {SP} GROUP BY ALL", {}),
+            "i_deptobj": (f"SELECT org_group, dept, bucket, character, object, fiscal_year, SUM(budget) AS budget "
+                          f"FROM {VIEW} WHERE {SP} AND fiscal_year >= :b0 GROUP BY ALL", {"b0": INSIGHT_BASE}),
+            # budget vs actual, annual operating scope, last 3 closed years (dept × object)
+            "i_bva": (f"""SELECT org_group, dept, bucket, character, object, fiscal_year,
+                              SUM(budget) FILTER (WHERE scenario = 'Budget') AS bud,
+                              SUM(budget) FILTER (WHERE scenario = 'Actual') AS act
+                       FROM {VIEW} WHERE revenue_or_spending = 'Spending' AND {BUCKET_EX['Spending']} AND {OPS}
+                         AND bucket <> 'Reserves & Other' AND fiscal_year BETWEEN :la - 2 AND :la GROUP BY ALL""",
+                      {"la": LAST_ACTUAL}),
+            # budget vs actual, all appropriated funds, by department
+            "i_under": (f"""SELECT org_group, dept, fiscal_year,
+                                SUM(budget) FILTER (WHERE scenario = 'Budget') AS bud,
+                                SUM(budget) FILTER (WHERE scenario = 'Actual') AS act
+                         FROM {VIEW} WHERE revenue_or_spending = 'Spending' AND {BUCKET_EX['Spending']}
+                           AND fund_category <> 'Unspecified' AND bucket <> 'Reserves & Other'
+                           AND fiscal_year BETWEEN :la - 2 AND :la GROUP BY ALL""", {"la": LAST_ACTUAL}),
+        }
+    R = run_all(specs) if page != "about" else {}
+
+    # ---- breadcrumb (full path; window may hide early levels)
+    with st.container(horizontal=True, gap="small", vertical_alignment="center", wrap=True, key="crumbs"):
+      if page != "insights":
+        st.button(f"{spec['icon']} {spec['title']}", key="crumb-root", on_click=set_path, args=(exp_page, []),
+                  disabled=not path, help="Back to the top of this view")
+        for i, name in enumerate(path):
+            st.button(f"› {short(name, 38)}", key=f"crumb-{i}", on_click=set_path, args=(exp_page, path[: i + 1]),
+                      disabled=i == len(path) - 1, help=f"{LV[i][1]}: {name}")
+      else:
+        st.caption(f"Patterns found automatically in the {'data' if SNAPSHOT else 'live data'}: budget trends FY{INSIGHT_BASE} → FY{year}; "
+                   f"budget vs actual FY{LAST_ACTUAL - 2}–FY{LAST_ACTUAL} (bars = actual, — = adopted). "
+                   "Explore › opens the drill path.")
+
+    # ================================================================ insights
+    if page == "insights":
+        render_insights(R, year, F)
+
+    # ================================================================ explorer pages
+    elif page in EXPLORERS:
+        widths = []
+        for _ in visible:
+            widths += [3.1, 0.18]
+        cols = st.columns(widths[:-1] + [3.6], gap="small")
+
+        for j, i in enumerate(visible):
+            c = cols[2 * j]
+            df = R[f"col{i}"]
+            df = df.assign(now=df["now"] * F[year], base=df["base"] * F[base]).sort_values("now", ascending=False)
+            sel = path[i] if i < d else None
+            parent = path[i - 1] if i > 0 else ("All funds" if exp_page == "funds" else "San Francisco")
+            with c:
+                st.markdown(f"<div class='colhead'>{LV[i][1]} · {len(df)}</div>"
+                            f"<div class='colsub' title='{parent}'>in {short(parent, 40)}</div>",
+                            unsafe_allow_html=True)
+                if df.empty:
+                    st.caption("No amounts for this selection.")
+                    continue
+                with st.container(height=COL_H, border=False):
+                    v = df.iloc[::-1]
+                    unit, _ = unit_of(v["now"])
+                    colors = [BLUE if (sel is None or m == sel) else BLUE_LIGHT for m in v["member"]]
+                    chg = [(n / b - 1) if b > 0 else None for n, b in zip(v["now"], v["base"])]
+                    flags = outlier_flags(v, LV[i][0], base)
+                    fig = go.Figure(go.Bar(
+                        x=v["now"] / unit, y=[short(m, 28) + f[0] for m, f in zip(v["member"], flags)], orientation="h",
+                        marker=dict(color=colors, cornerradius=3), customdata=[[m] for m in v["member"]],
+                        text=[money(n) for n in v["now"]], textposition="outside", cliponaxis=False,
+                        textfont=dict(color=INK2, size=10),
+                        hovertext=[f"<b>{m}</b><br>FY{year}: {money(n)}<br>FY{base}: {money(b)}"
+                                   + (f"<br>Change: {x:+.0%}" if x is not None else "") + f[1]
+                                   + ("" if i == len(LV) - 1 else "<br><i>Click to drill down</i>")
+                                   for m, n, b, x, f in zip(v["member"], v["now"], v["base"], chg, flags)],
+                        hoverinfo="text"))
+                    style(fig, max(min(COL_H - 12, 46 * len(v) + 20), 26 * len(v) + 20))
+                    lo, hi = min(v["now"].min() / unit, 0), max(v["now"].max() / unit, 0)
+                    span = (hi - lo) or 1
+                    # room for outside labels on both sides (negative bars label to the left of zero)
+                    fig.update_xaxes(range=[lo - (0.45 * span if lo < 0 else 0), hi + 0.45 * span])
+                    if sel is not None:
+                        fig.update_yaxes(tickfont=dict(color=INK2))
+                    ev = st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch",
+                                         key=f"c-{exp_page}-{i}-{'|'.join(path[:i])}-{year}-{base}-{fund}",
+                                         on_select="rerun", selection_mode="points")
+                    m = clicked(ev)
+                    if m is not None and m != sel:
+                        set_path(exp_page, path[:i] + [m])
+                        st.rerun()
+            if j < len(visible) - 1:
+                cols[2 * j + 1].markdown("<div class='arrow'>›</div>", unsafe_allow_html=True)
+
+        # ---- detail panel for the current selection
+        with cols[-1]:
+            node_name = path[-1] if path else ("All funds" if exp_page == "funds" else "San Francisco")
+            node_level = LV[d - 1][1] if d else "Citywide"
+            st.markdown(f"<div class='colhead'>{node_level}</div>"
+                        f"<div style='font-weight:600;font-size:1.05rem;margin-bottom:.35rem'>{node_name}</div>", unsafe_allow_html=True)
+            fs = pd.Series(F)
+            nd = R["node"].set_index("fiscal_year").sort_index().fillna(0.0)
+            nd = nd.mul(fs.reindex(nd.index).fillna(1.0), axis=0)
+            na = R["node_act"].set_index("fiscal_year").sort_index().fillna(0.0)
+            na = na.mul(fs.reindex(na.index).fillna(1.0), axis=0)
+            now_v = nd["total"].get(year, 0.0)
+            base_v = nd["total"].get(base, 0.0)
+            cityk = R["city"].iloc[0].fillna(0).copy()
+            cityk["now_d"] *= F[year]; cityk["now_net"] *= F[year]; cityk["base_net"] *= F[base]
+            official = side == "Spending" and not path and fund == "All funds"
+            head_now, head_base = (cityk.now_net, cityk.base_net) if official else (now_v, base_v)
+            n_yrs = year - base
+            cagr = (head_now / head_base) ** (1 / n_yrs) - 1 if head_base > 0 and head_now > 0 and n_yrs > 0 else None
+            m1, m2 = st.columns(2)
+            m1.metric(f"FY{year}", money(head_now),
+                      f"{money(head_now - head_base)} vs FY{base}" if head_base else None,
+                      help=("Official citywide total, net of interdepartmental transfers. Columns show direct "
+                            f"spending ({money(now_v)}), which excludes transfers between funds."
+                            if official else "Excludes transfers between funds."))
+            m2.metric(f"Growth / yr since FY{base}", f"{cagr:.1%}" if cagr is not None else "—",
+                      f"{head_now / head_base:.1f}x" if head_base > 0 else None, delta_color="off")
+            m3, m4 = st.columns(2)
+            m3.metric(f"Share of city {side.lower()}", f"{now_v / cityk.now_d:.1%}" if cityk.now_d else "—")
+            if side == "Spending":
+                lab = nd["labor"].get(year, 0.0)
+                m4.metric("Labor share", f"{lab / now_v:.0%}" if now_v else "—", help="Salaries + benefits")
+            else:
+                gfv = nd["gf"].get(year, 0.0)
+                m4.metric("General Fund share", f"{gfv / now_v:.0%}" if now_v else "—")
+            # budget vs actual for the last closed year, annual operating funds (comparable scope)
+            bo, ao = na["bud_op"].get(LAST_ACTUAL, 0.0), na["act_op"].get(LAST_ACTUAL, 0.0)
+            m5, m6 = st.columns(2)
+            m5.metric(f"FY{LAST_ACTUAL} actual vs adopted", f"{ao / bo - 1:+.0%}" if bo else "—",
+                      f"{money(ao - bo)}" if bo else None, delta_color="inverse" if side == "Spending" else "normal",
+                      help="Annual operating funds only, where a year's adopted budget and actuals are comparable. "
+                           "Adopted = original budget; mid-year supplementals aren't in this data.")
+            m6.metric(f"FY{LAST_ACTUAL} {'spent' if side == 'Spending' else 'collected'}", money(ao) if bo or ao else "—",
+                      f"budget {money(bo)}" if bo else None, delta_color="off")
+
+            # trend mini-chart: selected year dark, comparison year mid, others light
+            tr = nd["total"].reindex(YEARS, fill_value=0)
+            act = na["act_all"].reindex([y for y in YEARS if y <= LAST_ACTUAL]).dropna()
+            act = act[act != 0]
+            unit, sfx = unit_of(list(tr.values) + list(act.values))
+            fig = go.Figure(go.Bar(
+                x=tr.index, y=tr.values / unit, name="Adopted budget",
+                marker=dict(color=[BLUE if y == year else BLUE_MID if y == base else BLUE_LIGHT for y in tr.index],
+                            cornerradius=2),
+                hovertemplate="FY%{x} budget: $%{y:,.2f}" + sfx + "<extra></extra>"))
+            if len(act):
+                fig.add_trace(go.Scatter(x=act.index, y=act.values / unit, mode="markers", name="Actual",
+                                         marker=dict(color=INK, size=6, symbol="diamond"),
+                                         hovertemplate="FY%{x} actual: $%{y:,.2f}" + sfx + "<extra></extra>"))
+            style(fig, 170)
+            fig.update_xaxes(showticklabels=True, tickfont=dict(color=INK2, size=10), dtick=4)
+            fig.update_yaxes(showticklabels=True, tickfont=dict(color=INK2, size=10), gridcolor=GRID,
+                             showgrid=True, tickprefix="$", ticksuffix=sfx)
+            st.markdown(f"<div class='colhead'>Trend FY{YEARS[0]}–FY{YEARS[-1]} · bars = adopted, ◆ = actual</div>",
+                        unsafe_allow_html=True)
+            st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch", key=f"trend-{exp_page}-{'|'.join(path)}")
+
+            # movers among the children of the selection (click to drill)
+            if d < len(LV):
+                kids = R[f"col{d}"].assign(now=lambda x: x["now"] * F[year], base=lambda x: x["base"] * F[base])
+                kids = kids.assign(change=lambda x: x["now"] - x["base"])
+                kids = kids[kids["change"] != 0]
+                if len(kids):
+                    mv = pd.concat([kids.nlargest(4, "change"), kids.nsmallest(3, "change")])
+                    mv = mv.drop_duplicates("member").sort_values("change")
+                    unit, _ = unit_of(mv["change"])
+                    st.markdown(f"<div class='colhead'>Biggest movers by {LV[d][1].lower()}, FY{base}→FY{year}</div>",
+                                unsafe_allow_html=True)
+                    fig = go.Figure(go.Bar(
+                        x=mv["change"] / unit, y=[short(m, 26) for m in mv["member"]], orientation="h",
+                        marker=dict(color=[UP if c >= 0 else DOWN for c in mv["change"]], cornerradius=3),
+                        customdata=[[m] for m in mv["member"]],
+                        text=[("+" if c >= 0 else "") + money(c) for c in mv["change"]], textposition="outside",
+                        cliponaxis=False, textfont=dict(color=INK2, size=10),
+                        hovertext=[f"<b>{m}</b><br>Change: {money(c)}<br><i>Click to drill down</i>"
+                                   for m, c in zip(mv["member"], mv["change"])], hoverinfo="text"))
+                    style(fig, 40 + 26 * len(mv))
+                    lo, hi = min(mv["change"].min() / unit, 0), max(mv["change"].max() / unit, 0)
+                    pad = (hi - lo) * 0.35 or 1
+                    fig.update_xaxes(range=[lo - (pad if lo < 0 else 0), hi + pad], zeroline=True,
+                                     zerolinecolor=INK2)
+                    ev = st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch",
+                                         key=f"mv-{exp_page}-{'|'.join(path)}-{year}-{base}-{fund}",
+                                         on_select="rerun", selection_mode="points")
+                    m = clicked(ev)
+                    if m is not None:
+                        set_path(exp_page, path + [m])
+                        st.rerun()
+            notes = []
+            if any(c in ("bucket", "character", "object", "sub_object") for c, _ in LV[: d + 1]) and base < 2019 <= year:
+                notes.append("Some names changed in FY2019; most are matched, a few older lines show separately.")
+            if side == "Revenue" and "dept" in [c for c, _ in LV[:d]]:
+                notes.append("Department revenue = revenue booked to it; General Fund tax support isn't allocated.")
+            for n in notes:
+                st.caption(n)
+
+    # ================================================================ line items
+    elif page == "items":
+        sc1, sc2 = st.columns([4, 1])
+        search = sc1.text_input("Filter", placeholder="Filter any column, e.g. overtime, Medi-Cal, landing",
+                                label_visibility="collapsed")
+        det = R["items"]
+        det = det.assign(now=det["now"] * F[year], base=det["base"] * F[base])
+        if search:
+            mask = det.select_dtypes("object").apply(lambda c: c.str.contains(search, case=False, na=False)).any(axis=1)
+            det = det[mask]
+        det = det.assign(change=det["now"] - det["base"]).rename(columns={
+            "org_group": "Service area", "dept": "Department", "program": "Program", "bucket": "Category",
+            "character": "Type" if side == "Spending" else "Source", "object": "Object", "sub_object": "Sub-object",
+            "fund_type": "Fund type", "fund": "Fund", "base": f"FY{base}", "now": f"FY{year}", "change": "Change"})
+        sc2.download_button("Download CSV", det.to_csv(index=False).encode(), width="stretch",
+                            file_name=f"sf_budget_{exp_page}_FY{base}_FY{year}.csv")
+        mf = st.column_config.NumberColumn(format="$%,.0f")
+        st.dataframe(det, width="stretch", height=640, hide_index=True,
+                     column_config={f"FY{base}": mf, f"FY{year}": mf, "Change": mf})
+        st.caption(f"{len(det):,} {side.lower()} line items (largest 5,000) for the selection in "
+                   f"“{spec['title']}”. Change the selection there; this table follows it.")
+
+    # ================================================================ about / queries
+    else:
+        a1, a2 = st.columns([2, 3])
+        with a1:
+            st.markdown(("""
+**Source:** DataSF *Budget* (xdgd-c79v), adopted budget FY2010–FY2028, plus actuals.
+This public copy runs on a snapshot of that data (refreshed each budget cycle); the queries
+below run in DuckDB against it.
+""" if SNAPSHOT else """
+**Source:** DataSF *Budget* (xdgd-c79v), adopted budget FY2010–FY2028, in `workspace.sf_budget`.
+Every view queries the SQL warehouse live; repeats within 5 minutes reuse results.
+""") + (f"\n**Questions, errors or feature requests:** [open an issue or discussion]({FEEDBACK_URL}).\n" if FEEDBACK_URL else "") + """
+
+**How to read it**
+- Columns show **direct** amounts: transfers between funds are excluded because they were booked
+  inconsistently across years. The citywide spending headline is the **official net** total.
+- **Program** detail exists only through FY2018; since FY2019 it's just Operating/Capital/etc.,
+  so it isn't a drill level here (it's in the line items).
+- The FY2019 financial-system migration renamed many types/objects and fund types. Names are
+  standardized where they match; a few older lines still appear separately.
+- Department-level revenue is only revenue booked to that department; General Fund taxes
+  aren't allocated to departments.
+""")
+        with a2:
+            st.markdown(f"**Queries behind the last {PAGES[ss.last_explorer]['title'].lower()} view**")
+            with st.container(height=600, border=False):
+                for label, stmt, p, secs, cached in ss.query_log:
+                    st.markdown(f"`{label}` · {secs:.2f}s" + (" · cache" if cached else ""))
+                    st.code(stmt + (f"\n-- params: {p}" if p else ""), language="sql")

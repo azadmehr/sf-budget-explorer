@@ -1,0 +1,31 @@
+# SF Budget Explorer
+
+An interactive look at San Francisco's city budget, FY2010–FY2028: what the City planned to spend (adopted budget), what it actually spent, and where the money comes from.
+
+**[Open the dashboard »](APP_URL)**
+
+## What you can do
+- **What's surprising**: cards flagging patterns found automatically. Examples: departments growing much faster than the city overall, lines that run over budget year after year, taxes that have stalled.
+- **Drill down** by organization (service area → department → category → object), by spending type, by revenue source, or by fund. Click any bar to go a level deeper.
+- **Compare any two years**, in nominal dollars, inflation-adjusted dollars, or dollars per resident.
+- **Download** the line items behind any selection as CSV.
+
+## Data
+- Source: [DataSF Budget dataset](https://data.sfgov.org/d/xdgd-c79v) (adopted budgets) and the [Controller's actuals](https://data.sfgov.org/d/bpnb-jwfb), published by the City and County of San Francisco.
+- This app runs on a snapshot in `data/` (Parquet), refreshed each budget cycle. Snapshot date: November 26, 2026.
+- Department and service-area views show **direct** spending. Transfers between funds are excluded because they're booked inconsistently across years.
+- Program-level detail exists only through FY2018. Many account names changed in the FY2019 financial-system migration; they're standardized where they match.
+- Inflation adjustment uses Bay Area CPI. Per-resident figures use SF population. FY2027–28 assume 3% inflation and flat population.
+
+This is an independent project, not an official City product. Always check figures against the City's own budget documents before citing them.
+
+## Questions, errors, ideas
+- **Found a number that looks wrong, or want a feature?** [Open an issue](../../issues/new/choose).
+- **General questions or discussion:** [Discussions](../../discussions).
+
+## Run it yourself
+```
+pip install -r requirements.txt
+streamlit run app.py
+```
+The **About & queries** page shows the SQL behind every view, so you can check how each number is built.
