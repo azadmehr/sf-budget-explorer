@@ -231,7 +231,7 @@ def render_payee_grid(vals, gov, yrs, ylast, sel_txt):
     shown = d.head(ss.grid_n)
     tot = d.now.sum()
     st.caption(f"{len(d):,} payees · {money(tot)} paid in FY{ylast} for {sel_txt}. "
-               f"Sorted by {GRID_SORTS[sort].lower()}. **Open ›** shows a payee's contracts, memos and targets "
+               f"Sorted by {GRID_SORTS[sort].lower()}. **Click a card** to see a payee's contracts, memos and targets "
                "(homelessness grantees) and its payments by year.")
     memo_n = PMEMO.groupby("vendor").size() if PMEMO is not None else pd.Series(dtype=int)
     NCOL = 4
@@ -260,7 +260,8 @@ def render_payee_grid(vals, gov, yrs, ylast, sel_txt):
                     f"<div class='pmeta'>{chg}</div>"
                     f"<div class='pspark'>{spark_svg(vals.loc[v, yrs].values)}</div>"
                     f"<div class='pbadges'>{''.join(badges) or '&nbsp;'}</div>", unsafe_allow_html=True)
-                st.button("Open ›", key=f"open-{i}-{abs(hash(v)) % 10**8}", on_click=_open_card, args=(v,), type="tertiary")
+                st.button(f"Open {name}", key=f"open-{i}-{abs(hash(v)) % 10**8}", on_click=_open_card, args=(v,),
+                          type="tertiary")   # stretched invisibly over the whole card (CSS): click anywhere on the tile
     if len(d) > ss.grid_n:
         st.button(f"Show {min(24, len(d) - ss.grid_n)} more", key="grid-more",
                   on_click=lambda: ss.__setitem__("grid_n", ss.grid_n + 24))
@@ -535,7 +536,13 @@ h4 {{font-size: 1.25rem !important; line-height: 1.3 !important; padding-top: .5
 .stApp {{background: {GROUND};}}
 [class*="st-key-callout-"] {{background: {ACCENT_SOFT}; border-left: 4px solid {ACCENT}; border-radius: 6px; padding: 12px 16px;}}
 [class*="st-key-callout-"] p {{color: {INK}; margin: 0;}}
-[class*="st-key-pcard-"] {{background:{SURFACE}; border-radius:6px; padding:12px 16px 4px 16px !important; gap:4px !important;}}
+[class*="st-key-pcard-"] {{background:{SURFACE}; border-radius:6px; padding:12px 16px 12px 16px !important; gap:4px !important;
+  position:relative; cursor:pointer; transition: border-color .12s, box-shadow .12s;}}
+[class*="st-key-pcard-"]:hover {{border-color:{ACCENT} !important; box-shadow:0 2px 8px rgba(17,17,17,.08);}}
+[class*="st-key-pcard-"]:has(button:focus-visible) {{outline:2px solid {ACCENT}; outline-offset:2px;}}
+[class*="st-key-open-"] {{position:absolute !important; inset:0; z-index:2; margin:0 !important;}}
+[class*="st-key-open-"] > div, [class*="st-key-open-"] button {{width:100% !important; height:100% !important;}}
+[class*="st-key-open-"] button {{opacity:0; cursor:pointer;}}
 .pname {{font-weight:600; font-size:.95rem; color:{INK}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}}
 .pnum {{font-family:'Newsreader', Georgia, serif; font-size:1.5625rem; font-weight:600; color:{INK}; line-height:1.15; margin-top:4px;}}
 .pmeta {{font-size:.8rem; color:{INK2}; font-variant-numeric: tabular-nums;}}
