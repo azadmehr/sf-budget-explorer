@@ -701,7 +701,7 @@ with main:
                             hovertext=[f"<b>{m}</b><br>Paid FY{pay_year}: {money(n)}<br>FY{pay_base}: {money(b)}"
                                        + ("<br>Government unit" if g else "") + "<br><i>Click for payment history</i>"
                                        for m, n, b, g in zip(v["member"], v["now"], v["base"], v["govt_unit"])],
-                            hoverinfo="text"))
+                            hoverinfo="none"))
                         style(fig, max(min(COL_H - 12, 46 * len(v) + 20), 26 * len(v) + 20))
                         fig.update_xaxes(range=[0, v["now"].max() / unit * 1.45])
                         ev = st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch",
@@ -737,19 +737,20 @@ with main:
                     fig = go.Figure(go.Bar(
                         x=v["now"] / unit, y=[short(m, 28) + f[0] for m, f in zip(v["member"], flags)], orientation="h",
                         marker=dict(color=colors, cornerradius=3), customdata=[[m] for m in v["member"]],
-                        text=[money(n) for n in v["now"]], textposition="outside", cliponaxis=False,
+                        text=[money(n) + ("" if x is None else f"  {x:+.0%}" if abs(x) < 10 else f"  {n / b:.0f}x")
+                              for n, b, x in zip(v["now"], v["base"], chg)], textposition="outside", cliponaxis=False,
                         textfont=dict(color=INK2, size=10),
                         hovertext=[f"<b>{m}</b><br>FY{year}: {money(n)}<br>FY{base}: {money(b)}"
                                    + (f"<br>Change: {x:+.0%}" if x is not None else "") + f[1]
                                    + ("<br><i>Click to see who was paid</i>" if i == len(LV) - 1 and pay_on
                                       and side == "Spending" else "" if i == len(LV) - 1 else "<br><i>Click to drill down</i>")
                                    for m, n, b, x, f in zip(v["member"], v["now"], v["base"], chg, flags)],
-                        hoverinfo="text"))
+                        hoverinfo="none"))
                     style(fig, max(min(COL_H - 12, 46 * len(v) + 20), 26 * len(v) + 20))
                     lo, hi = min(v["now"].min() / unit, 0), max(v["now"].max() / unit, 0)
                     span = (hi - lo) or 1
                     # room for outside labels on both sides (negative bars label to the left of zero)
-                    fig.update_xaxes(range=[lo - (0.45 * span if lo < 0 else 0), hi + 0.45 * span])
+                    fig.update_xaxes(range=[lo - (0.9 * span if lo < 0 else 0), hi + 0.9 * span])
                     if sel is not None:
                         fig.update_yaxes(tickfont=dict(color=INK2))
                     ev = st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch",
@@ -847,7 +848,7 @@ with main:
                         text=[("+" if c >= 0 else "") + money(c) for c in mv["change"]], textposition="outside",
                         cliponaxis=False, textfont=dict(color=INK2, size=10),
                         hovertext=[f"<b>{m}</b><br>Change: {money(c)}<br><i>Click to drill down</i>"
-                                   for m, c in zip(mv["member"], mv["change"])], hoverinfo="text"))
+                                   for m, c in zip(mv["member"], mv["change"])], hoverinfo="none"))
                     style(fig, 40 + 26 * len(mv))
                     lo, hi = min(mv["change"].min() / unit, 0), max(mv["change"].max() / unit, 0)
                     pad = (hi - lo) * 0.35 or 1
@@ -876,7 +877,7 @@ with main:
                     hovertext=[f"<b>{v}</b><br>FY{pay_year}: {money(n)} ({n / tot:.1%} of payments)<br>"
                                f"FY{pay_base}: {money(b)}" + ("<br>Government unit" if g else "")
                                for v, n, b, g in zip(pv["vendor"], pv["now"], pv["base"], pv["govt_unit"])],
-                    hoverinfo="text"))
+                    hoverinfo="none"))
                 style(fig, 40 + 24 * len(pv))
                 fig.update_xaxes(range=[0, pv["now"].max() / unit * 1.35])
                 st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch",
