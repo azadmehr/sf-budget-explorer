@@ -32,9 +32,16 @@ _FL = pd.read_parquet(FLAG_FILE) if HAS_PAY and os.path.exists(FLAG_FILE) else p
 FLAGS = _FL.set_index("vendor")["note"].to_dict()
 FLAG_LEVEL = _FL.set_index("vendor")["level"].astype(int).to_dict()   # 3 = Tier 3, 2 = Tier 2, 1 = unresolved FY25 findings
 # Status palette (reserved for state; always paired with an icon + word, never color alone)
-S_GOOD, S_WARN, S_SERIOUS, S_CRIT, S_NEUTRAL = "#0ca30c", "#fab219", "#ec835a", "#d03b3b", "#8a8984"
-TINT = {"good": "#dcf1dc", "warn": "#fdefcc", "serious": "#fbe2d7", "crit": "#f6d8d8", "neutral": "#efeeea"}
-OVERSIGHT = {3: ("⛔ Tier 3", S_CRIT, "crit"), 2: ("▲ Tier 2", S_SERIOUS, "serious"), 1: ("● Findings", S_WARN, "warn")}
+# Clarity semantic colors (separate from the accent); each always paired with an icon + word
+S_GOOD, S_WARN, S_FIND, S_CRIT, S_NEUTRAL = "#3D6648", "#8F5A12", "#C69A57", "#A13D2A", "#8A8A8A"
+TINT = {"good": "#E2ECE4", "warn": "#F8F0E3", "serious": "#F1E4D2", "crit": "#F5E0DB", "neutral": "#F0F0F0"}
+OVERSIGHT = {3: ("⛔ Tier 3", S_CRIT, "crit"), 2: ("▲ Tier 2", S_WARN, "serious"), 1: ("● Findings", S_FIND, "warn")}
+
+
+def callout(md):
+    """The one 'problem' message per view: accent rule + soft accent ground (Clarity signal)."""
+    with st.container(key=f"callout-{abs(hash(md)) % 10**6}"):
+        st.markdown(md)
 
 
 def oversight_badge(v):
@@ -44,7 +51,7 @@ def oversight_badge(v):
 
 def bar_colors(vendors, govt):
     """Payee bars: status color for Controller-flagged payees, else blue (lighter for government units)."""
-    return [OVERSIGHT[FLAG_LEVEL[v]][1] if v in FLAG_LEVEL else (BLUE_MID if g else BLUE) for v, g in zip(vendors, govt)]
+    return [OVERSIGHT[FLAG_LEVEL[v]][1] if v in FLAG_LEVEL else ("#B5B5B5" if g else BAR) for v, g in zip(vendors, govt)]
 
 
 def _tint_oversight(col):
@@ -74,8 +81,8 @@ def _tint_reported(col):
     return out
 
 
-OVERSIGHT_LEGEND = ("Color key · Controller oversight: ⛔ red = Tier 3 (most severe) · ▲ orange = Tier 2 · "
-                    "● amber = unresolved FY25 monitoring findings · blue = none on record.")
+OVERSIGHT_LEGEND = ("Key · Controller oversight: ⛔ Tier 3 (most severe, rust) · ▲ Tier 2 (brown) · "
+                    "● unresolved FY25 monitoring findings (tan) · gray = none on record.")
 FLAG_SRC = "https://media.api.sf.gov/documents/FY25_Nonprofit_Monitoring_Program_Annual_Report_-_Final.pdf"
 FLAG_MARK = " ⚑"
 def _pq(name):
@@ -123,7 +130,7 @@ def render_home(R, year, pay_year):
                "oversight commission memos and contract targets.")
 
     st.markdown(f"#### Homelessness grantees · FY{pay_year}")
-    st.info(HOM_CONTEXT, icon=":material/info:")
+    callout(HOM_CONTEXT)
     h = R["h_hom"].copy()
     tot = h["total"].sum()
     k = PKPI.groupby("vendor").agg(n=("status", "size"), rep=("status", lambda x: (x != "Not reported in memo").sum())) \
@@ -143,7 +150,7 @@ def render_home(R, year, pay_year):
               "Targets with a reported result"]]
     st.caption(f"{len(h)} organizations paid {money(tot)} by Homelessness Services in FY{pay_year}. "
                "**Click a row** to open the organization's page.")
-    st.caption(OVERSIGHT_LEGEND + " Targets: green = at least half have a reported result; gray = none reported.")
+    st.caption(OVERSIGHT_LEGEND + " Targets: green = at least half have a reported result · gray = none reported.")
     sty = show.style.apply(_tint_oversight, subset=["Controller oversight (FY25)"]).apply(
         _tint_reported, subset=["Targets with a reported result"]).format(
         {"Paid": "${:,.0f}", "Share": "{:.1f}%", "No-bid share": "{:.0f}%"}, na_rep="")
@@ -215,7 +222,7 @@ def render_payee_profile(v):
                        "approval memo itself reports; most memos report monitoring findings, not results against targets.")
             show = kpi.assign(_d=pd.to_datetime(kpi.date, errors="coerce")).sort_values(["_d", "program"], ascending=[False, True])[["program", "date", "kind", "objective", "status", "evidence", "url"]]
             show = show.assign(status=show.status.map(lambda x: RESULT_STYLE.get(x, (x, None))[0]))
-            st.caption("Color key: ✓ green = met · ✗ red = missed · ! orange = monitoring finding · – gray = no result reported.")
+            st.caption("Key: ✓ met (green) · ✗ missed (rust) · ! monitoring finding (brown) · – no result reported (gray).")
             st.dataframe(show.rename(columns={"program": "Program", "date": "Memo date", "kind": "Type", "objective": "Objective",
                                               "status": "Result in memo", "evidence": "Basis", "url": "Memo"}).style.apply(
                              _tint_result, subset=["Result in memo"]),
@@ -260,9 +267,13 @@ OPS = "is_annual_operating"   # scope where a year's adopted budget and that yea
 N_COLS = 3          # level columns visible at once
 COL_H = 600         # px; each column scrolls internally beyond this
 
-BLUE, BLUE_LIGHT, BLUE_MID = "#2a78d6", "#b7d3f6", "#5598e7"
-UP, DOWN = "#2a78d6", "#e34948"
-INK, INK2, GRID = "#0b0b0b", "#52514e", "#e6e5e0"
+# Clarity "signal" palette (civic): monochrome data, red accent only for the problem / what's clickable.
+# Names kept from the original blue scheme: BLUE = focus mark, BLUE_MID = comparison, BLUE_LIGHT = context.
+BLUE, BLUE_LIGHT, BLUE_MID = "#2B2B2B", "#C4C4C4", "#7A7A7A"
+UP, DOWN, DECREASE = "#5A5A5A", "#C8333A", "#ABABAB"
+BAR = "#8C8C8C"   # default bar before anything is selected
+INK, INK2, GRID = "#111111", "#5E5E5E", "#D9D9D9"
+GROUND, SURFACE, ACCENT, ACCENT_SOFT = "#FAFAFA", "#FFFFFF", "#C8333A", "#FBE9EA"
 PLOTLY_CONFIG = {"displayModeBar": False}
 
 ORG = [("org_group", "Service area"), ("dept", "Department")]
@@ -419,14 +430,22 @@ def goto_page(p):
 
 # ---------------------------------------------------------------- styles (compact, one screen)
 st.markdown(f"""<style>
+@import url('https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Public+Sans:wght@400;500;700&display=swap');
+html, body, .stApp, .stMarkdown, button, input, textarea, [data-testid="stMetric"] {{font-family: 'Public Sans', system-ui, sans-serif;}}
+h1, h2, h3, h4 {{font-family: 'Newsreader', Georgia, serif !important; font-weight: 600 !important; letter-spacing: -0.01em; color:{INK};}}
+h3 {{font-size: 1.5625rem !important; line-height: 1.2 !important;}}
+h4 {{font-size: 1.25rem !important; line-height: 1.3 !important; padding-top: .5rem !important;}}
+.stApp {{background: {GROUND};}}
+[class*="st-key-callout-"] {{background: {ACCENT_SOFT}; border-left: 4px solid {ACCENT}; border-radius: 6px; padding: 12px 16px;}}
+[class*="st-key-callout-"] p {{color: {INK}; margin: 0;}}
 .block-container {{padding: 0.8rem 3rem 0.4rem 0.6rem; max-width: 100%;}}
 header[data-testid="stHeader"] {{height: 0; background: transparent;}}
 h1, h2, h3 {{margin: 0 !important; padding: 0 !important;}}
 div[data-testid="stVerticalBlock"] {{gap: 0.45rem;}}
-div[data-testid="stMetric"] {{background:#f3f2ef; border-radius:8px; padding:.35rem .6rem;}}
+div[data-testid="stMetric"] {{background:{SURFACE}; border:1px solid {GRID}; border-radius:6px; padding:8px 12px;}}
 div[data-testid="stMetricValue"] {{font-size: 1.25rem;}}
 div[data-testid="stMetricLabel"] p {{font-size: .78rem;}}
-.st-key-rail button {{width: 44px; height: 44px; padding: 0; border-radius: 10px;}}
+.st-key-rail button {{width: 44px; height: 44px; padding: 0; border-radius: 6px;}}
 .st-key-rail {{gap: .35rem; padding-top: .2rem;}}
 [data-baseweb="tooltip"], [data-testid="stTooltipContent"], [role="tooltip"] {{pointer-events: none !important;}}
 header[data-testid="stHeader"], .stAppToolbar {{pointer-events: none; background: transparent;}}
@@ -982,7 +1001,7 @@ with main:
                 with st.container(height=COL_H, border=False):
                     v = df.iloc[::-1]
                     unit, _ = unit_of(v["now"])
-                    colors = [BLUE if (sel is None or m == sel) else BLUE_LIGHT for m in v["member"]]
+                    colors = [BAR if sel is None else BLUE if m == sel else BLUE_LIGHT for m in v["member"]]
                     chg = [(n / b - 1) if b > 0 else None for n, b in zip(v["now"], v["base"])]
                     flags = outlier_flags(v, LV[i][0], base)
                     fig = go.Figure(go.Bar(
@@ -1094,7 +1113,7 @@ with main:
                                 unsafe_allow_html=True)
                     fig = go.Figure(go.Bar(
                         x=mv["change"] / unit, y=[short(m, 26) for m in mv["member"]], orientation="h",
-                        marker=dict(color=[UP if c >= 0 else DOWN for c in mv["change"]], cornerradius=3),
+                        marker=dict(color=[UP if c >= 0 else DECREASE for c in mv["change"]], cornerradius=3),
                         customdata=[[m] for m in mv["member"]],
                         text=[("+" if c >= 0 else "") + money(c) for c in mv["change"]], textposition="outside",
                         cliponaxis=False, textfont=dict(color=INK2, size=10),
@@ -1141,7 +1160,7 @@ with main:
             elif HAS_PAY and side == "Spending" and not pay_on:
                 st.caption("Payee detail isn't available at this level.")
             if HOM in path and HAS_PAY:
-                st.info(HOM_CONTEXT, icon=":material/info:")
+                callout(HOM_CONTEXT)
             notes = []
             if any(c in ("bucket", "character", "object", "sub_object") for c, _ in LV[: d + 1]) and base < 2019 <= year:
                 notes.append("Some names changed in FY2019; most are matched, a few older lines show separately.")

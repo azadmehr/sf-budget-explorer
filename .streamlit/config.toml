@@ -1,7 +1,9 @@
+# Clarity "signal" theme (civic): monochrome, red accent for what's clickable / the one problem.
 [theme]
 base = "light"
-primaryColor = "#2a78d6"
-backgroundColor = "#fcfcfb"
-secondaryBackgroundColor = "#f3f2ef"
-textColor = "#0b0b0b"
+primaryColor = "#C8333A"
+backgroundColor = "#FAFAFA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#111111"
 font = "sans serif"
+borderColor = "#D9D9D9"
