@@ -31,10 +31,95 @@ FLAG_FILE = os.path.join(DATA_DIR, "payee_flags.parquet")   # official Controlle
 FLAGS = (pd.read_parquet(FLAG_FILE).set_index("vendor")["note"].to_dict() if HAS_PAY and os.path.exists(FLAG_FILE) else {})
 FLAG_SRC = "https://media.api.sf.gov/documents/FY25_Nonprofit_Monitoring_Program_Annual_Report_-_Final.pdf"
 FLAG_MARK = " ⚑"
+def _pq(name):
+    f = os.path.join(DATA_DIR, name + ".parquet")
+    return pd.read_parquet(f) if HAS_PAY and os.path.exists(f) else None
+PCON, PMEMO, PKPI = _pq("payee_contracts"), _pq("payee_memos"), _pq("memo_kpis")
+HOM = "Homelessness Services (HOM)"
+HOM_CONTEXT = (
+    "**Context for homelessness spending.** The Controller's [Assessment of Rapid Rehousing]"
+    "(https://media.api.sf.gov/documents/RRH_Assessment_Final_Report.pdf) (Nov 17, 2026) found 49% of households "
+    "returned to homelessness after the program ended. The 2025–26 Civil Grand Jury's [\"At Scale, At Risk\"]"
+    "(https://media.api.sf.gov/documents/2026_CGJ_Rpt_At_Scale_At_Risk_-_Upgrading_Data_and_Oversight_to_Improve_Homele_woZ0ksh.pdf) "
+    "found contract reviews focus on fiscal compliance and occupancy, with no safety measures."
+    + (f" In {PKPI.memo_id.nunique()} HSH contract-approval memos reviewed here, "
+       f"{(PKPI.status == 'Not reported in memo').mean():.0%} of the {len(PKPI)} contract objectives have no reported result."
+       if PKPI is not None else ""))
 
 
 def payee_label(m, n=28):
     return short(m.title() if m.isupper() else m, n) + (FLAG_MARK if m in FLAGS else "")
+
+
+def render_payee_profile(v):
+    """Payee profile from public City records: HSH contracts, commission memos, contract objectives."""
+    name = v.title() if v.isupper() else v
+    st.markdown(f"#### {name}{FLAG_MARK if v in FLAGS else ''}")
+    if v in FLAGS:
+        st.caption(f"⚑ {FLAGS[v]} ([Controller FY25 report]({FLAG_SRC}))")
+    con = PCON[PCON.vendor == v] if PCON is not None else pd.DataFrame()
+    mem = PMEMO[PMEMO.vendor == v].sort_values("date_dt", ascending=False) if PMEMO is not None else pd.DataFrame()
+    kpi = PKPI[PKPI.vendor == v] if PKPI is not None else pd.DataFrame()
+    if con.empty and mem.empty:
+        st.caption("No HSH contracts or commission memos on file for this payee in this dataset "
+                   "(profiles cover Homelessness Services grantees).")
+        return
+    today = pd.Timestamp.today().normalize()
+    act = con[con.end >= today] if len(con) else con
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Active HSH contracts", f"{len(act)}", f"{money(act.agreed.sum())} agreed" if len(act) else None, delta_color="off")
+    k2.metric("Of which no-bid", f"{act.no_bid.mean():.0%}" if len(act) else "—",
+              help="Emergency no-bid procurement or the Admin Code Ch. 21B waiver for homelessness programs, per the "
+                   "contract's purchasing authority (DataSF Supplier Contracts).")
+    k3.metric("Commission memos", f"{len(mem)}", help="HSH Homelessness Oversight Commission approval packets found for this payee.")
+    if len(kpi):
+        rep_ = (kpi.status != "Not reported in memo").sum()
+        k4.metric("Contract targets with a reported result", f"{rep_} of {len(kpi)}",
+                  f"{(kpi.status.str.startswith(('Missed', 'Finding', 'Not met'))).sum()} missed or with findings", delta_color="off")
+    t1, t2, t3 = st.tabs(["Commission memos", "Contract targets", "HSH contracts"])
+    with t1:
+        if mem.empty:
+            st.caption("No commission memos found for this payee.")
+        for _, r in mem.iterrows():
+            bits = [x for x in [r.action, f"NTE {money(r.total_nte)}" if pd.notna(r.total_nte) else "", r.selection] if isinstance(x, str) and x]
+            with st.expander(f"{r.date} · {r.program or 'Program'} · " + " · ".join(bits)):
+                if isinstance(r.served, str) and r.served:
+                    st.markdown(f"**Service level:** {r.served}")
+                if isinstance(r.performance_history, str) and r.performance_history:
+                    st.markdown("**Performance history (quoted from the memo):**")
+                    st.markdown("> " + r.performance_history.replace("•", "\n> •").replace("$", "\\$"))
+                else:
+                    st.caption("This memo has no performance-history section (often a new agreement).")
+                if isinstance(r.url, str) and r.url:
+                    st.markdown(f"[Open the memo (PDF)]({r.url})")
+    with t2:
+        if kpi.empty:
+            st.caption("No contract objectives parsed for this payee.")
+        else:
+            st.caption("Service and outcome objectives from each contract's Appendix A. 'Result' shows only what the "
+                       "approval memo itself reports; most memos report monitoring findings, not results against targets.")
+            show = kpi.assign(_d=pd.to_datetime(kpi.date, errors="coerce")).sort_values(["_d", "program"], ascending=[False, True])[["program", "date", "kind", "objective", "status", "evidence", "url"]]
+            st.dataframe(show.rename(columns={"program": "Program", "date": "Memo date", "kind": "Type", "objective": "Objective",
+                                              "status": "Result in memo", "evidence": "Basis", "url": "Memo"}),
+                         hide_index=True, width="stretch", height=300,
+                         column_config={"Memo": st.column_config.LinkColumn(display_text="PDF"),
+                                        "Objective": st.column_config.TextColumn(width="large")})
+    with t3:
+        if con.empty:
+            st.caption("No HSH contracts found for this payee.")
+        else:
+            cc = con.sort_values("end", ascending=False).assign(active=lambda d: d.end >= today)
+            cc = cc[["contract_no", "title", "start", "end", "active", "agreed", "paid", "no_bid", "authority"]]
+            mf = st.column_config.NumberColumn(format="$%,.0f")
+            st.dataframe(cc.rename(columns={"contract_no": "Contract", "title": "Title", "start": "Start", "end": "End",
+                                            "active": "Active", "agreed": "Agreed", "paid": "Paid to date", "no_bid": "No-bid",
+                                            "authority": "Purchasing authority"}),
+                         hide_index=True, width="stretch", height=300,
+                         column_config={"Agreed": mf, "Paid to date": mf,
+                                        "Start": st.column_config.DateColumn(), "End": st.column_config.DateColumn()})
+            st.caption("HSH (department HOM) contracts from DataSF Supplier Contracts (cqi5-hm2d). Agreed amounts are "
+                       "multi-year not-to-exceed totals.")
+    st.caption("From public City records: Controller monitoring, HSH commission memos, DataSF contracts. Quoted, not rated.")
 
 
 def flag_caption(names):
@@ -907,6 +992,8 @@ with main:
                                f"(payee detail starts FY{PAY_START}).")
             elif HAS_PAY and side == "Spending" and not pay_on:
                 st.caption("Payee detail isn't available at this level.")
+            if HOM in path and HAS_PAY:
+                st.info(HOM_CONTEXT, icon=":material/info:")
             notes = []
             if any(c in ("bucket", "character", "object", "sub_object") for c, _ in LV[: d + 1]) and base < 2019 <= year:
                 notes.append("Some names changed in FY2019; most are matched, a few older lines show separately.")
@@ -953,16 +1040,30 @@ with main:
             wide.insert(0, "Government unit", gov.reindex(wide.index).map({True: "Yes", False: ""}))
             wide.insert(1, "Controller oversight (FY25)", [FLAGS.get(v, "") for v in wide.index])
             wide = wide.reset_index().rename(columns={"vendor": "Payee"})
+            if "_pending_payee" in ss:
+                ss.payee_search = ss.pop("_pending_payee")
             sc1, sc2 = st.columns([4, 1])
             search = sc1.text_input("Filter payees", placeholder="Filter payees, e.g. Tenderloin, Kaiser, Shelter",
                                     key="payee_search", label_visibility="collapsed")
             if search:
-                wide = wide[wide["Payee"].str.contains(search, case=False, na=False)]
+                wide = wide[wide["Payee"].str.contains(search, case=False, na=False, regex=False)]
             sc2.download_button("Download CSV", wide.to_csv(index=False).encode(), width="stretch",
                                 file_name="sf_payees.csv")
+            exact = [v for v in wide["Payee"] if search and v.lower() == search.strip().lower()]
+            one = exact[0] if exact else (wide["Payee"].iloc[0] if len(wide) == 1 else None)
+            if one:
+                render_payee_profile(one)
+            else:
+                st.caption("Click a row to open that payee's profile: City contracts, oversight commission memos and "
+                           "contract targets (homelessness grantees).")
             mf = st.column_config.NumberColumn(format="$%,.0f")
-            st.dataframe(wide, width="stretch", height=640, hide_index=True,
-                         column_config={c: mf for c in wide.columns if c.startswith("FY")})
+            ev = st.dataframe(wide, width="stretch", height=360 if one else 600, hide_index=True,
+                              column_config={c: mf for c in wide.columns if c.startswith("FY")},
+                              on_select="rerun", selection_mode="single-row", key=f"payee-table-{search}")
+            rows = getattr(getattr(ev, "selection", None), "rows", None) or []
+            if rows and wide["Payee"].iloc[rows[0]] != one:
+                ss._pending_payee = wide["Payee"].iloc[rows[0]]
+                st.rerun()
             st.caption(f"{len(wide):,} payees for {sel_txt}"
                        + (f" ({fund})" if fund != "All funds" else "")
                        + f". Actual payments FY{PAY_START}–FY{LAST_ACTUAL} from the Controller's vendor payments "
