@@ -93,7 +93,7 @@ HOM = "Homelessness Services (HOM)"
 HOM_CONTEXT = (
     "**Context for homelessness spending.** The Controller's [Assessment of Rapid Rehousing]"
     "(https://media.api.sf.gov/documents/RRH_Assessment_Final_Report.pdf) (Nov 17, 2026) found 49% of households "
-    "returned to homelessness after the program ended. The 2025–26 Civil Grand Jury's [\"At Scale, At Risk\"]"
+    "returned to homelessness within three years of moving in. The 2025–26 Civil Grand Jury's [\"At Scale, At Risk\"]"
     "(https://media.api.sf.gov/documents/2026_CGJ_Rpt_At_Scale_At_Risk_-_Upgrading_Data_and_Oversight_to_Improve_Homele_woZ0ksh.pdf) "
     "found contract reviews focus on fiscal compliance and occupancy, with no safety measures."
     + (f" In {PKPI.memo_id.nunique()} HSH contract-approval memos reviewed here, "
@@ -106,31 +106,60 @@ def payee_label(m, n=28):
 
 
 def render_home(R, year, pay_year):
-    st.markdown("San Francisco's city budget, FY2010–FY2028: what the City planned to spend, what it actually spent, "
-                "where the money comes from, and who it was paid to. Start anywhere below.")
-    tiles = [("insights", "What's surprising", "Patterns found automatically: fastest-growing departments, lines over budget, stalled taxes."),
-             ("spend_org", "Spending by organization", "Drill from service area to department to the line item."),
-             ("rev_src", "Revenue by source", "Taxes, fees, state and federal money, and how each has changed."),
-             ("payees", "Who was paid", "Every vendor, nonprofit and agency the City paid, FY2019 on.")]
-    cols = st.columns(4)
-    for c, (pg, title, desc) in zip(cols, tiles):
-        with c.container(border=True, height=150):
-            st.button(f"{PAGES[pg]['icon']} {title}", key=f"home-{pg}", on_click=goto_page, args=(pg,), type="tertiary")
-            st.caption(desc)
+    st.markdown("### San Francisco pays about $450M a year to homelessness nonprofits. Is anyone checking the results?")
+    st.markdown("This site is built from the City's own payments, contracts and oversight records. "
+                "It shows, for each homelessness grantee, **what it's paid, whether it's meeting its contract targets, "
+                "and whether anyone's checking.** The full city budget is below.")
+    if HAS_PAY and PCON is not None and PKPI is not None:
+        act = PCON[PCON.end >= pd.Timestamp.today().normalize()]
+        nb = act[act.no_bid].agreed.sum() / max(act.agreed.sum(), 1)
+        rep = (PKPI.status != "Not reported in memo").mean()
+        h0 = R["h_hom"]
+        ov = h0[h0.vendor.isin(FLAGS)]
+        stats = [
+            (f"{rep:.0%}", "of contract targets have a reported result",
+             f"{len(PKPI)} service and outcome targets in {PKPI.memo_id.nunique()} oversight-commission approval memos; "
+             f"{int((PKPI.status != 'Not reported in memo').sum())} have a result stated.", None),
+            (f"{nb:.0%}", "of active contract dollars are no-bid",
+             f"{money(act[act.no_bid].agreed.sum())} of {money(act.agreed.sum())} awarded under emergency or "
+             "Admin Code Ch. 21B no-bid authority (DataSF Supplier Contracts).", None),
+            ("49%", "of rapid rehousing households returned to homelessness",
+             "Within three years of move-in, FY22–FY23 placements. Contract targets don't measure this.",
+             "https://media.api.sf.gov/documents/RRH_Assessment_Final_Report.pdf"),
+            (f"{len(ov)}", "grantees have open City findings",
+             f"Controller corrective-action tier or unresolved FY25 monitoring findings; paid {money(ov.total.sum())} in FY{pay_year}.", None),
+        ]
+        cols = st.columns(4)
+        for c, (num, lab, det, link) in zip(cols, stats):
+            with c.container(border=True, height=210):
+                st.markdown(f"<div class='pnum' style='font-size:2rem'>{num}</div><div class='pname'>{lab}</div>",
+                            unsafe_allow_html=True)
+                st.caption(det + (f" [Controller report ›]({link})" if link else ""))
+
+        st.markdown("#### What would fix it")
+        with st.container(key="callout-asks"):
+            st.markdown(
+                "1. **An actual-vs-target table in every approval memo.** Target, result, met or missed. The targets are "
+                "already in each agreement's Appendix A.\n"
+                "2. **Score the 2028 re-solicitation on outcomes.** Returns to homelessness 12 and 36 months after exit, "
+                "cost per lasting exit, safety incidents, and an annual public provider scorecard.\n"
+                "3. **No Ch. 21B no-bid renewals without published results** for the prior term.\n\n"
+                "**Who decides:** the [Homelessness Oversight Commission]"
+                "(https://www.sf.gov/departments/homelessness-oversight-commission) (first Thursday of the month, "
+                "9am, City Hall Room 416; written comment by 5pm the day before) and the Board's Budget & Finance "
+                "Committee, which approves grants over $10M.")
+
     if not HAS_PAY:
         return
-    st.markdown("#### Find an organization")
+    st.markdown("#### Look up a grantee")
     vend = R["h_vendors"]
     nonce = ss.get("home_nonce", 0)
     st.selectbox("Find an organization", vend["vendor"].tolist(), index=None, key=f"home_find_{nonce}",
-                 placeholder=f"Type a name: any of {len(vend):,} payees paid in FY{pay_year}, e.g. Episcopal, Kaiser, Five Keys",
+                 placeholder=f"Type a name: any of {len(vend):,} payees paid in FY{pay_year}, e.g. Episcopal, Larkin, Five Keys",
                  format_func=lambda v: nice(v) + (FLAG_MARK if v in FLAGS else ""),
                  on_change=lambda: open_payee(ss.get(f"home_find_{nonce}")), label_visibility="collapsed")
-    st.caption("Opens the organization's page: payments by year and, for homelessness grantees, its City contracts, "
-               "oversight commission memos and contract targets.")
 
     st.markdown(f"#### Homelessness grantees · FY{pay_year}")
-    callout(HOM_CONTEXT)
     h = R["h_hom"].copy()
     tot = h["total"].sum()
     k = PKPI.groupby("vendor").agg(n=("status", "size"), rep=("status", lambda x: (x != "Not reported in memo").sum())) \
@@ -149,7 +178,7 @@ def render_home(R, year, pay_year):
     show = h[["Organization", "Paid", "Share", "Controller oversight (FY25)", "Active HSH contracts", "No-bid share", "Memos",
               "Targets with a reported result"]]
     st.caption(f"{len(h)} organizations paid {money(tot)} by Homelessness Services in FY{pay_year}. "
-               "**Click a row** to open the organization's page.")
+               "**Click a row** to open the organization's page: payments, contracts, commission memos and each target.")
     st.caption(OVERSIGHT_LEGEND + " Targets: green = at least half have a reported result · gray = none reported.")
     sty = show.style.apply(_tint_oversight, subset=["Controller oversight (FY25)"]).apply(
         _tint_reported, subset=["Targets with a reported result"]).format(
@@ -167,6 +196,17 @@ def render_home(R, year, pay_year):
     st.button(f"{PAGES['spend_org']['icon']} Explore Homelessness Services spending ›", key="home-hom-drill",
               on_click=lambda: (ss.__setitem__("pending", ("spend_org", ["Human Welfare & Neighborhood Development", HOM])),
                                 goto_page("spend_org")), type="tertiary")
+
+    st.markdown("#### The rest of the city budget")
+    tiles = [("insights", "What's surprising", "Fastest-growing departments, lines over budget, stalled taxes."),
+             ("spend_org", "Spending by organization", "Drill from service area to department to the line item."),
+             ("rev_src", "Revenue by source", "Taxes, fees, state and federal money, and how each has changed."),
+             ("payees", "Who was paid", "Every vendor, nonprofit and agency the City paid, FY2019 on.")]
+    cols = st.columns(4)
+    for c, (pg, title, desc) in zip(cols, tiles):
+        with c.container(border=True, height=150):
+            st.button(f"{PAGES[pg]['icon']} {title}", key=f"home-{pg}", on_click=goto_page, args=(pg,), type="tertiary")
+            st.caption(desc)
 
 
 def nice(v):
