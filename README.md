@@ -15,6 +15,7 @@ An interactive look at San Francisco's city budget, FY2010–FY2028: what the Ci
 - Source: [DataSF Budget dataset](https://data.sfgov.org/d/xdgd-c79v) (adopted budgets) and the [Controller's actuals](https://data.sfgov.org/d/bpnb-jwfb), published by the City and County of San Francisco.
 - This app runs on a snapshot in `data/` (Parquet), refreshed each budget cycle. Snapshot date: November 26, 2026.
 - Payee detail: [Controller's Vendor Payments](https://data.sfgov.org/d/n9pm-xkyq), FY2019 onward, matched to the same departments and accounts. Payments between City departments and payroll aren't vendor payments, so payee totals are lower than spending.
+- Oversight flags (⚑): payees with a Controller corrective-action tier or unresolved findings in the [Controller's FY25 Citywide Nonprofit Monitoring report](https://media.api.sf.gov/documents/FY25_Nonprofit_Monitoring_Program_Annual_Report_-_Final.pdf). Names are matched by hand for homelessness grantees; a missing flag doesn't mean an organization wasn't reviewed.
 - Department and service-area views show **direct** spending. Transfers between funds are excluded because they're booked inconsistently across years.
 - Program-level detail exists only through FY2018. Many account names changed in the FY2019 financial-system migration; they're standardized where they match.
 - Inflation adjustment uses Bay Area CPI. Per-resident figures use SF population. FY2027–28 assume 3% inflation and flat population.

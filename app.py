@@ -27,6 +27,23 @@ ADJ_TABLE = "dim_year_adj" if SNAPSHOT else "workspace.sf_budget.dim_year_adj"
 HAS_PAY = SNAPSHOT and os.path.exists(os.path.join(DATA_DIR, "payments.parquet"))   # DataSF vendor payments
 PAY_COLS = {"org_group", "dept", "bucket", "character", "object", "sub_object", "fund_type", "fund"}
 PAY_START = 2019
+FLAG_FILE = os.path.join(DATA_DIR, "payee_flags.parquet")   # official Controller oversight designations by payee
+FLAGS = (pd.read_parquet(FLAG_FILE).set_index("vendor")["note"].to_dict() if HAS_PAY and os.path.exists(FLAG_FILE) else {})
+FLAG_SRC = "https://media.api.sf.gov/documents/FY25_Nonprofit_Monitoring_Program_Annual_Report_-_Final.pdf"
+FLAG_MARK = " ⚑"
+
+
+def payee_label(m, n=28):
+    return short(m.title() if m.isupper() else m, n) + (FLAG_MARK if m in FLAGS else "")
+
+
+def flag_caption(names):
+    hit = [m for m in names if m in FLAGS]
+    if not hit:
+        return
+    lines = [f"⚑ **{payee_label(m, 40).replace(FLAG_MARK, '')}**: {FLAGS[m]}" for m in hit[:6]]
+    more = f"  \n…and {len(hit) - 6} more on the payees page." if len(hit) > 6 else ""
+    st.caption("  \n".join(lines) + more + f"  \n[Source: Controller FY25 Nonprofit Monitoring report]({FLAG_SRC})")
 FEEDBACK_URL = os.environ.get("FEEDBACK_URL", "https://github.com/azadmehr/sf-budget-explorer/issues/new/choose")
 WAREHOUSE_ID = os.environ.get("DATABRICKS_WAREHOUSE_ID", "3fadcb038eb8597b")
 CACHE_TTL = 300
@@ -693,7 +710,7 @@ with main:
                         v = pdf.iloc[::-1]
                         unit, _ = unit_of(v["now"])
                         fig = go.Figure(go.Bar(
-                            x=v["now"] / unit, y=[short(m.title() if m.isupper() else m, 28) for m in v["member"]],
+                            x=v["now"] / unit, y=[payee_label(m) for m in v["member"]],
                             orientation="h", customdata=[[m] for m in v["member"]],
                             marker=dict(color=[BLUE_MID if g else BLUE for g in v["govt_unit"]], cornerradius=3),
                             text=[money(n) for n in v["now"]], textposition="outside", cliponaxis=False,
@@ -712,6 +729,7 @@ with main:
                             ss.payee_search = m
                             goto_page("payees")
                             st.rerun()
+                    flag_caption(list(pdf["member"]))
                     if pay_year != year:
                         st.caption(f"Actual payments in FY{pay_year}, the latest complete year.")
 
@@ -870,7 +888,7 @@ with main:
                 st.markdown(f"<div class='colhead'>Who was paid, FY{pay_year} · top {len(pv)} of {n_p:,} payees · "
                             f"{money(tot)} paid</div>", unsafe_allow_html=True)
                 fig = go.Figure(go.Bar(
-                    x=pv["now"] / unit, y=[short(v.title() if v.isupper() else v, 30) for v in pv["vendor"]],
+                    x=pv["now"] / unit, y=[payee_label(v, 30) for v in pv["vendor"]],
                     orientation="h", marker=dict(color=[BLUE_MID if g else BLUE for g in pv["govt_unit"]], cornerradius=3),
                     text=[money(v) for v in pv["now"]], textposition="outside", cliponaxis=False,
                     textfont=dict(color=INK2, size=10),
@@ -882,6 +900,7 @@ with main:
                 fig.update_xaxes(range=[0, pv["now"].max() / unit * 1.35])
                 st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch",
                                 key=f"pay-{exp_page}-{'|'.join(path)}-{pay_year}-{fund}")
+                flag_caption(list(pv["vendor"])[::-1])
                 st.button("All payees ›", key="to-payees", on_click=goto_page, args=("payees",), type="tertiary")
                 if pay_year != year:
                     st.caption(f"Payments shown for FY{pay_year}, the latest complete year "
@@ -932,6 +951,7 @@ with main:
             wide = wide[yrs].sort_values(pay_year if pay_year in yrs else yrs[-1], ascending=False)
             wide.columns = [f"FY{y}" for y in yrs]
             wide.insert(0, "Government unit", gov.reindex(wide.index).map({True: "Yes", False: ""}))
+            wide.insert(1, "Controller oversight (FY25)", [FLAGS.get(v, "") for v in wide.index])
             wide = wide.reset_index().rename(columns={"vendor": "Payee"})
             sc1, sc2 = st.columns([4, 1])
             search = sc1.text_input("Filter payees", placeholder="Filter payees, e.g. Tenderloin, Kaiser, Shelter",
@@ -947,7 +967,9 @@ with main:
                        + (f" ({fund})" if fund != "All funds" else "")
                        + f". Actual payments FY{PAY_START}–FY{LAST_ACTUAL} from the Controller's vendor payments "
                          "(DataSF n9pm-xkyq). Payments between City departments (work orders) and payroll "
-                         "aren't vendor payments, so totals are lower than spending. Change the selection in "
+                         "aren't vendor payments, so totals are lower than spending. ⚑ / 'Controller oversight' = the payee had a "
+                         "Controller corrective-action tier or unresolved findings in FY25 citywide nonprofit monitoring "
+                         f"([report]({FLAG_SRC})). Change the selection in "
                          f"“{spec['title']}”; this table follows it.")
 
     # ================================================================ about / queries
