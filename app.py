@@ -51,6 +51,66 @@ def payee_label(m, n=28):
     return short(m.title() if m.isupper() else m, n) + (FLAG_MARK if m in FLAGS else "")
 
 
+def render_home(R, year, pay_year):
+    st.markdown("San Francisco's city budget, FY2010–FY2028: what the City planned to spend, what it actually spent, "
+                "where the money comes from, and who it was paid to. Start anywhere below.")
+    tiles = [("insights", "What's surprising", "Patterns found automatically: fastest-growing departments, lines over budget, stalled taxes."),
+             ("spend_org", "Spending by organization", "Drill from service area to department to the line item."),
+             ("rev_src", "Revenue by source", "Taxes, fees, state and federal money, and how each has changed."),
+             ("payees", "Who was paid", "Every vendor, nonprofit and agency the City paid, FY2019 on.")]
+    cols = st.columns(4)
+    for c, (pg, title, desc) in zip(cols, tiles):
+        with c.container(border=True, height=150):
+            st.button(f"{PAGES[pg]['icon']} {title}", key=f"home-{pg}", on_click=goto_page, args=(pg,), type="tertiary")
+            st.caption(desc)
+    if not HAS_PAY:
+        return
+    st.markdown("#### Find an organization")
+    vend = R["h_vendors"]
+    nonce = ss.get("home_nonce", 0)
+    st.selectbox("Find an organization", vend["vendor"].tolist(), index=None, key=f"home_find_{nonce}",
+                 placeholder=f"Type a name: any of {len(vend):,} payees paid in FY{pay_year}, e.g. Episcopal, Kaiser, Five Keys",
+                 format_func=lambda v: (v.title() if v.isupper() else v) + (FLAG_MARK if v in FLAGS else ""),
+                 on_change=lambda: open_payee(ss.get(f"home_find_{nonce}")), label_visibility="collapsed")
+    st.caption("Opens the organization's page: payments by year and, for homelessness grantees, its City contracts, "
+               "oversight commission memos and contract targets.")
+
+    st.markdown(f"#### Homelessness grantees · FY{pay_year}")
+    st.info(HOM_CONTEXT, icon=":material/info:")
+    h = R["h_hom"].copy()
+    tot = h["total"].sum()
+    k = PKPI.groupby("vendor").agg(n=("status", "size"), rep=("status", lambda x: (x != "Not reported in memo").sum())) \
+        if PKPI is not None else pd.DataFrame(columns=["n", "rep"])
+    m = PMEMO.groupby("vendor").size() if PMEMO is not None else pd.Series(dtype=int)
+    con = PCON[PCON.end >= pd.Timestamp.today().normalize()].groupby("vendor").agg(
+        active=("contract_no", "size"), nobid=("no_bid", "mean")) if PCON is not None else pd.DataFrame(columns=["active", "nobid"])
+    h["Organization"] = [(v.title() if v.isupper() else v) for v in h.vendor]
+    h["Paid"] = h["total"]
+    h["Share"] = h["total"] / tot
+    h["Controller oversight (FY25)"] = [FLAGS.get(v, "") for v in h.vendor]
+    h["Active HSH contracts"] = h.vendor.map(con["active"]).astype("Int64")
+    h["No-bid share"] = h.vendor.map(con["nobid"])
+    h["Memos"] = h.vendor.map(m).astype("Int64")
+    h["Targets with a reported result"] = [f"{int(k.loc[v, 'rep'])} of {int(k.loc[v, 'n'])}" if v in k.index else "" for v in h.vendor]
+    show = h[["Organization", "Paid", "Share", "Controller oversight (FY25)", "Active HSH contracts", "No-bid share", "Memos",
+              "Targets with a reported result"]]
+    st.caption(f"{len(h)} organizations paid {money(tot)} by Homelessness Services in FY{pay_year}. "
+               "**Click a row** to open the organization's page.")
+    ev = st.dataframe(show, hide_index=True, width="stretch", height=420, on_select="rerun", selection_mode="single-row",
+                      key=f"home-hom-{nonce}", column_config={
+                          "Paid": st.column_config.NumberColumn(format="$%,.0f"),
+                          "Share": st.column_config.NumberColumn(format="percent"),
+                          "No-bid share": st.column_config.NumberColumn(format="percent"),
+                          "Controller oversight (FY25)": st.column_config.TextColumn(width="medium")})
+    rows = getattr(getattr(ev, "selection", None), "rows", None) or []
+    if rows:
+        open_payee(h.vendor.iloc[rows[0]])
+        st.rerun()
+    st.button(f"{PAGES['spend_org']['icon']} Explore Homelessness Services spending ›", key="home-hom-drill",
+              on_click=lambda: (ss.__setitem__("pending", ("spend_org", ["Human Welfare & Neighborhood Development", HOM])),
+                                goto_page("spend_org")), type="tertiary")
+
+
 def render_payee_profile(v):
     """Payee profile from public City records: HSH contracts, commission memos, contract objectives."""
     name = v.title() if v.isupper() else v
@@ -166,7 +226,8 @@ PAGES = {
     **({"payees": dict(icon=":material/groups:", title="Who was paid: vendors & grantees")} if HAS_PAY else {}),
     "about": dict(icon=":material/info:", title="About the data & queries"),
 }
-PAGES = {"insights": dict(icon=":material/lightbulb:", title="What's surprising"), **PAGES}
+PAGES = {"home": dict(icon=":material/home:", title="SF Budget Explorer"),
+         "insights": dict(icon=":material/lightbulb:", title="What's surprising"), **PAGES}
 EXPLORERS = [p for p in PAGES if "levels" in PAGES[p]]
 INSIGHT_BASE = 2019   # first year of the current chart of accounts → object names comparable from here
 STABLE_COLS = {"org_group", "dept", "bucket", "fund_type"}  # names comparable across the FY2019 migration
@@ -264,7 +325,7 @@ def run_all(specs):
 
 # ---------------------------------------------------------------- state
 ss = st.session_state
-ss.setdefault("page", "insights")
+ss.setdefault("page", "home")
 ss.setdefault("last_explorer", "spend_org")
 ss.setdefault("paths", {p: [] for p in EXPLORERS})
 if "pending" in ss:
@@ -273,6 +334,17 @@ if "pending" in ss:
 if ss.page in EXPLORERS or ss.page == "payees":
     ss.query_log = []  # the About page shows the queries of the last explorer render
 ss.setdefault("query_log", [])
+
+
+def open_payee(v):
+    """Jump straight to a payee's profile on the payees page (citywide selection so every payee is listed)."""
+    if not v:
+        return
+    ss.home_nonce = ss.get("home_nonce", 0) + 1   # fresh widget keys on Home, so old selections don't re-fire
+    ss.last_explorer = "spend_org"
+    ss.pending = ("spend_org", [])
+    ss._pending_payee = v
+    ss.page = "payees"
 
 
 def set_path(page, path):
@@ -296,6 +368,9 @@ div[data-testid="stMetricValue"] {{font-size: 1.25rem;}}
 div[data-testid="stMetricLabel"] p {{font-size: .78rem;}}
 .st-key-rail button {{width: 44px; height: 44px; padding: 0; border-radius: 10px;}}
 .st-key-rail {{gap: .35rem; padding-top: .2rem;}}
+[data-baseweb="tooltip"], [data-testid="stTooltipContent"], [role="tooltip"] {{pointer-events: none !important;}}
+header[data-testid="stHeader"], .stAppToolbar {{pointer-events: none; background: transparent;}}
+header[data-testid="stHeader"] button, header[data-testid="stHeader"] a, .stAppToolbar button, .stAppToolbar a {{pointer-events: auto;}}
 .colhead {{font-size:.72rem; letter-spacing:.05em; text-transform:uppercase; color:{INK2}; margin-bottom:-.3rem;}}
 .colsub {{font-size:.82rem; color:{INK}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}}
 .st-key-crumbs button {{padding: .05rem .55rem; min-height: 0; border-radius: 999px; font-size:.82rem;}}
@@ -752,11 +827,20 @@ with main:
         }
     if page == "payees":
         specs = {k: v for k, v in specs.items() if k == "payees"}
+    if page == "home":
+        specs = {}
+        if HAS_PAY:
+            specs["h_vendors"] = ("""SELECT vendor, SUM(paid) AS total FROM payments WHERE fiscal_year = :py
+                                     GROUP BY 1 HAVING SUM(paid) > 0 ORDER BY 2 DESC""", {"py": pay_year})
+            specs["h_hom"] = ("""SELECT vendor, SUM(paid) AS total FROM payments WHERE dept = :d AND fiscal_year = :py
+                                 GROUP BY 1 HAVING SUM(paid) > 0 ORDER BY 2 DESC""", {"d": HOM, "py": pay_year})
     R = run_all(specs) if page != "about" and specs else {}
 
     # ---- breadcrumb (full path; window may hide early levels)
     with st.container(horizontal=True, gap="small", vertical_alignment="center", wrap=True, key="crumbs"):
-      if page != "insights":
+      if page == "home":
+        pass
+      elif page != "insights":
         st.button(f"{spec['icon']} {spec['title']}", key="crumb-root", on_click=set_path, args=(exp_page, []),
                   disabled=not path, help="Back to the top of this view")
         for i, name in enumerate(path):
@@ -767,8 +851,12 @@ with main:
                    f"budget vs actual FY{LAST_ACTUAL - 2}–FY{LAST_ACTUAL} (bars = actual, — = adopted). "
                    "Explore › opens the drill path.")
 
+    # ================================================================ home
+    if page == "home":
+        render_home(R, year, pay_year)
+
     # ================================================================ insights
-    if page == "insights":
+    elif page == "insights":
         render_insights(R, year, F)
 
     # ================================================================ explorer pages
