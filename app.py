@@ -192,6 +192,7 @@ def spark_svg(values, w=150, h=34):
 
 def _open_card(v):
     ss._pending_payee = v
+    ss._scroll_top = True
 
 
 GRID_SORTS = {"Largest": "Largest this year", "Fastest growth": "Fastest growth since FY2019",
@@ -267,6 +268,64 @@ def render_payee_grid(vals, gov, yrs, ylast, sel_txt):
                   on_click=lambda: ss.__setitem__("grid_n", ss.grid_n + 24))
 
 
+def render_payment_overview(v):
+    """Every payee: what the City paid it by year, which departments paid, and what for (actual vendor payments)."""
+    q = {"v": v}
+    yr = _exec("SELECT fiscal_year, SUM(paid) AS paid FROM payments WHERE vendor = :v GROUP BY 1 ORDER BY 1", q)[0]
+    yr = yr[yr.fiscal_year <= LAST_ACTUAL]
+    if yr.empty:
+        st.caption("No vendor payments found for this payee.")
+        return
+    ly = int(yr.fiscal_year.max())
+    dep = _exec("""SELECT dept, SUM(paid) AS paid FROM payments WHERE vendor = :v AND fiscal_year = :y
+                   GROUP BY 1 HAVING SUM(paid) > 0 ORDER BY 2 DESC""", {**q, "y": ly})[0]
+    what = _exec("""SELECT sub_object AS what, SUM(paid) AS paid FROM payments WHERE vendor = :v AND fiscal_year = :y
+                    GROUP BY 1 HAVING SUM(paid) > 0 ORDER BY 2 DESC""", {**q, "y": ly})[0]
+    for d_ in (yr, dep, what):
+        d_["paid"] = d_["paid"].astype(float)
+    now = float(yr.loc[yr.fiscal_year == ly, "paid"].sum())
+    first = yr[yr.paid > 0].iloc[0]
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"Paid in FY{ly}", money(now))
+    if int(first.fiscal_year) == ly:
+        k2.metric("First paid", f"FY{ly}", "new this year", delta_color="off")
+    else:
+        k2.metric(f"Change since FY{int(first.fiscal_year)}", f"{'+' if now >= first.paid else '−'}{money(abs(now - first.paid))}",
+                  f"{now / first.paid:.1f}× FY{int(first.fiscal_year)}" if first.paid > 0 else None, delta_color="off")
+    k3.metric(f"Paid FY{int(yr.fiscal_year.min())}–FY{ly}", money(float(yr.paid.sum())))
+    k4.metric(f"Departments paying it, FY{ly}", f"{len(dep)}")
+    c1, c2, c3 = st.columns([1.15, 1, 1], gap="medium")
+    with c1:
+        st.markdown(f"<div class='colhead'>Paid by year, FY{int(yr.fiscal_year.min())}–FY{ly}</div>", unsafe_allow_html=True)
+        unit, sfx = unit_of(yr.paid)
+        fig = go.Figure(go.Bar(x=yr.fiscal_year, y=yr.paid / unit,
+                               marker=dict(color=[BLUE if y == ly else BLUE_LIGHT for y in yr.fiscal_year], cornerradius=3),
+                               text=[money(x) if y in (ly, int(first.fiscal_year)) else "" for x, y in zip(yr.paid, yr.fiscal_year)],
+                               textposition="outside", cliponaxis=False, textfont=dict(color=INK2, size=10),
+                               hovertemplate="FY%{x}: $%{y:,.1f}" + sfx + "<extra></extra>"))
+        style(fig, 200)
+        fig.update_xaxes(showticklabels=True, tickfont=dict(color=INK2, size=10), dtick=1)
+        fig.update_yaxes(showticklabels=False, range=[0, yr.paid.max() / unit * 1.25])
+        st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch", key=f"pv-yr-{v}")
+    for col, df, title, kcol in ((c2, dep, f"Which departments paid it, FY{ly}", "dept"),
+                                 (c3, what, f"What it was paid for, FY{ly}", "what")):
+        with col:
+            st.markdown(f"<div class='colhead'>{title}</div>", unsafe_allow_html=True)
+            top = df.head(7).iloc[::-1]
+            if len(df) > 7:
+                top = pd.concat([pd.DataFrame({kcol: [f"{len(df) - 7} others"], "paid": [df.paid.iloc[7:].sum()]}), top])
+            unit, _ = unit_of(top.paid)
+            fig = go.Figure(go.Bar(x=top.paid / unit, y=[short(x, 30) for x in top[kcol]], orientation="h",
+                                   marker=dict(color=[BLUE if i == len(top) - 1 else BLUE_LIGHT for i in range(len(top))], cornerradius=3),
+                                   text=[f"{money(x)} · {x / now:.0%}" for x in top.paid], textposition="outside", cliponaxis=False,
+                                   textfont=dict(color=INK2, size=10), hoverinfo="none"))
+            style(fig, 40 + 26 * len(top))
+            fig.update_xaxes(range=[0, top.paid.max() / unit * 1.6])
+            st.plotly_chart(fig, config=PLOTLY_CONFIG, width="stretch", key=f"pv-{kcol}-{v}")
+    st.caption("Actual vendor payments (nominal dollars), all City departments. 'What it was paid for' = the account "
+               "(sub-object) each payment was charged to.")
+
+
 def render_payee_profile(v):
     """Payee profile from public City records: HSH contracts, commission memos, contract objectives."""
     name = nice(v)
@@ -277,13 +336,18 @@ def render_payee_profile(v):
         st.markdown(f":{color}-badge[{OVERSIGHT[lv][0]}] {FLAGS[v]} · [Controller FY25 report]({FLAG_SRC})")
     else:
         st.markdown(":gray-badge[No Controller oversight flag on record]")
+    if ss.pop("_scroll_top", False):   # bring the opened page into view
+        st.iframe("<script>const d=window.parent.document;"
+                  "(d.querySelector('[data-testid=stMain]')||d.querySelector('.stMain')||d.scrollingElement).scrollTo({top:0});"
+                  "window.parent.scrollTo(0,0);</script>", height=1)   # fixed script, no user content
+    render_payment_overview(v)
     con = PCON[PCON.vendor == v] if PCON is not None else pd.DataFrame()
     mem = PMEMO[PMEMO.vendor == v].sort_values("date_dt", ascending=False) if PMEMO is not None else pd.DataFrame()
     kpi = PKPI[PKPI.vendor == v] if PKPI is not None else pd.DataFrame()
     if con.empty and mem.empty:
-        st.caption("No HSH contracts or commission memos on file for this payee in this dataset "
-                   "(profiles cover Homelessness Services grantees).")
+        st.caption("Contracts, commission memos and contract targets are on file only for Homelessness Services grantees.")
         return
+    st.markdown("#### Homelessness Services contracts & oversight")
     today = pd.Timestamp.today().normalize()
     act = con[con.end >= today] if len(con) else con
     k1, k2, k3, k4 = st.columns(4)
@@ -513,6 +577,7 @@ def open_payee(v):
     ss.last_explorer = "spend_org"
     ss.pending = ("spend_org", [])
     ss._pending_payee = v
+    ss._scroll_top = True
     ss.page = "payees"
 
 
