@@ -102,7 +102,7 @@ HOM_CONTEXT = (
 
 
 def payee_label(m, n=28):
-    return short(m.title() if m.isupper() else m, n) + (FLAG_MARK if m in FLAGS else "")
+    return short(nice(m), n) + (FLAG_MARK if m in FLAGS else "")
 
 
 def render_home(R, year, pay_year):
@@ -124,7 +124,7 @@ def render_home(R, year, pay_year):
     nonce = ss.get("home_nonce", 0)
     st.selectbox("Find an organization", vend["vendor"].tolist(), index=None, key=f"home_find_{nonce}",
                  placeholder=f"Type a name: any of {len(vend):,} payees paid in FY{pay_year}, e.g. Episcopal, Kaiser, Five Keys",
-                 format_func=lambda v: (v.title() if v.isupper() else v) + (FLAG_MARK if v in FLAGS else ""),
+                 format_func=lambda v: nice(v) + (FLAG_MARK if v in FLAGS else ""),
                  on_change=lambda: open_payee(ss.get(f"home_find_{nonce}")), label_visibility="collapsed")
     st.caption("Opens the organization's page: payments by year and, for homelessness grantees, its City contracts, "
                "oversight commission memos and contract targets.")
@@ -138,7 +138,7 @@ def render_home(R, year, pay_year):
     m = PMEMO.groupby("vendor").size() if PMEMO is not None else pd.Series(dtype=int)
     con = PCON[PCON.end >= pd.Timestamp.today().normalize()].groupby("vendor").agg(
         active=("contract_no", "size"), nobid=("no_bid", "mean")) if PCON is not None else pd.DataFrame(columns=["active", "nobid"])
-    h["Organization"] = [(v.title() if v.isupper() else v) for v in h.vendor]
+    h["Organization"] = [nice(v) for v in h.vendor]
     h["Paid"] = h["total"]
     h["Share"] = (h["total"] / tot * 100).round(1)
     h["Controller oversight (FY25)"] = [oversight_badge(v) for v in h.vendor]
@@ -169,9 +169,106 @@ def render_home(R, year, pay_year):
                                 goto_page("spend_org")), type="tertiary")
 
 
+def nice(v):
+    """ALL-CAPS vendor names to readable case without 'Children'S'-style errors; mixed-case names unchanged."""
+    v = str(v)
+    if not v.isupper():
+        return v
+    return re.sub(r"[A-Za-z]+('[A-Za-z]+)?", lambda m: m.group(0).capitalize(), v.lower())
+
+
+def spark_svg(values, w=150, h=34):
+    """Tiny trend line: gray line, dark dot on the latest year (Clarity: gray by default, mark the one that matters)."""
+    v = [float(x) for x in values]
+    lo, hi = min(v + [0.0]), max(v) or 1.0
+    xs = [i * (w - 8) / max(len(v) - 1, 1) + 4 for i in range(len(v))]
+    ys = [h - 4 - (y - lo) / ((hi - lo) or 1) * (h - 8) for y in v]
+    pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys))
+    return (f"<svg width='{w}' height='{h}' viewBox='0 0 {w} {h}' role='img' aria-label='trend'>"
+            f"<line x1='4' y1='{h-4}' x2='{w-4}' y2='{h-4}' stroke='{GRID}' stroke-width='1'/>"
+            f"<polyline points='{pts}' fill='none' stroke='#9A9A9A' stroke-width='2' stroke-linejoin='round'/>"
+            f"<circle cx='{xs[-1]:.1f}' cy='{ys[-1]:.1f}' r='3.5' fill='{INK}'/></svg>")
+
+
+def _open_card(v):
+    ss._pending_payee = v
+
+
+GRID_SORTS = {"Largest": "Largest this year", "Fastest growth": "Fastest growth since FY2019",
+              "Biggest increase": "Biggest dollar increase", "Flagged first": "Controller flags first"}
+
+
+def render_payee_grid(vals, gov, yrs, ylast, sel_txt):
+    """Card grid to find what to dig into: size, change, trend, flags; Open › goes to the payee page."""
+    import html as _h
+    c1, c2, c3 = st.columns([3.2, 2.2, 1.6])
+    sort = c1.segmented_control("Sort", list(GRID_SORTS), default="Largest", key="grid_sort",
+                                label_visibility="collapsed", help="How to order the cards") or "Largest"
+    hide = c2.toggle("Hide pass-through payees", value=True, key="grid_hide",
+                     help="Hides payees the City marks as related government units: mostly bond trustees and banks, "
+                          "health plans for employee benefits, and other public agencies. They dominate the totals "
+                          "but aren't programs you can evaluate.")
+    flagged_only = c3.toggle("Only flagged", value=False, key="grid_flagged", help="Only payees with a Controller oversight flag")
+    d = pd.DataFrame({"now": vals[ylast], "first": vals[yrs[0]], "total": vals.sum(axis=1)})
+    d["gov"] = gov.reindex(d.index).fillna(False)
+    d["lvl"] = [FLAG_LEVEL.get(v, 0) for v in d.index]
+    if hide:
+        d = d[~d.gov]
+    if flagged_only:
+        d = d[d.lvl > 0]
+    d = d[d.now > 0]
+    d["delta"] = d.now - d["first"]
+    d["mult"] = [n / f if f > 0 else None for n, f in zip(d.now, d["first"])]
+    if sort == "Largest":
+        d = d.sort_values("now", ascending=False)
+    elif sort == "Fastest growth":   # meaningful only for payees of some size
+        d = d[(d["first"] >= 250_000) & (d.now >= 1_000_000)].sort_values("mult", ascending=False)
+    elif sort == "Biggest increase":
+        d = d.sort_values("delta", ascending=False)
+    else:
+        d = d.sort_values(["lvl", "now"], ascending=[False, False])
+    ss.setdefault("grid_n", 24)
+    shown = d.head(ss.grid_n)
+    tot = d.now.sum()
+    st.caption(f"{len(d):,} payees · {money(tot)} paid in FY{ylast} for {sel_txt}. "
+               f"Sorted by {GRID_SORTS[sort].lower()}. **Open ›** shows a payee's contracts, memos and targets "
+               "(homelessness grantees) and its payments by year.")
+    memo_n = PMEMO.groupby("vendor").size() if PMEMO is not None else pd.Series(dtype=int)
+    NCOL = 4
+    for i in range(0, len(shown), NCOL):
+        cols = st.columns(NCOL)
+        for c, (v, r) in zip(cols, shown.iloc[i:i + NCOL].iterrows()):
+            name = nice(v)
+            if r["first"] > 0:
+                chg = f"{'+' if r.delta >= 0 else '−'}{money(abs(r.delta))} vs FY{yrs[0]}" + (
+                    f" · {r.mult:.1f}×" if r.mult and r.mult >= 1.5 else "")
+            else:
+                first_yr = next((y for y in yrs if vals.loc[v, y] > 0), ylast)
+                chg = f"New since FY{first_yr}"
+            badges = []
+            if r.lvl:
+                lab, col, tint = OVERSIGHT[int(r.lvl)]
+                badges.append(f"<span class='pbadge' style='background:{TINT[tint]};color:{col}'>{lab}</span>")
+            if v in memo_n.index:
+                badges.append(f"<span class='pbadge'>HSH memos · {int(memo_n[v])}</span>")
+            share = r.now / tot if tot else 0
+            with c.container(border=True, key=f"pcard-{i}-{abs(hash(v)) % 10**8}"):
+                st.markdown(
+                    f"<div class='pname' title='{_h.escape(name)}'>{_h.escape(short(name, 38))}</div>"
+                    f"<div class='pnum'>{money(r.now)}</div>"
+                    f"<div class='pmeta'>FY{ylast} · {share:.1%} of shown</div>"
+                    f"<div class='pmeta'>{chg}</div>"
+                    f"<div class='pspark'>{spark_svg(vals.loc[v, yrs].values)}</div>"
+                    f"<div class='pbadges'>{''.join(badges) or '&nbsp;'}</div>", unsafe_allow_html=True)
+                st.button("Open ›", key=f"open-{i}-{abs(hash(v)) % 10**8}", on_click=_open_card, args=(v,), type="tertiary")
+    if len(d) > ss.grid_n:
+        st.button(f"Show {min(24, len(d) - ss.grid_n)} more", key="grid-more",
+                  on_click=lambda: ss.__setitem__("grid_n", ss.grid_n + 24))
+
+
 def render_payee_profile(v):
     """Payee profile from public City records: HSH contracts, commission memos, contract objectives."""
-    name = v.title() if v.isupper() else v
+    name = nice(v)
     st.markdown(f"#### {name}{FLAG_MARK if v in FLAGS else ''}")
     if v in FLAGS:
         lv = FLAG_LEVEL.get(v, 1)
@@ -438,6 +535,13 @@ h4 {{font-size: 1.25rem !important; line-height: 1.3 !important; padding-top: .5
 .stApp {{background: {GROUND};}}
 [class*="st-key-callout-"] {{background: {ACCENT_SOFT}; border-left: 4px solid {ACCENT}; border-radius: 6px; padding: 12px 16px;}}
 [class*="st-key-callout-"] p {{color: {INK}; margin: 0;}}
+[class*="st-key-pcard-"] {{background:{SURFACE}; border-radius:6px; padding:12px 16px 4px 16px !important; gap:4px !important;}}
+.pname {{font-weight:600; font-size:.95rem; color:{INK}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}}
+.pnum {{font-family:'Newsreader', Georgia, serif; font-size:1.5625rem; font-weight:600; color:{INK}; line-height:1.15; margin-top:4px;}}
+.pmeta {{font-size:.8rem; color:{INK2}; font-variant-numeric: tabular-nums;}}
+.pspark {{margin:4px 0 2px 0;}}
+.pbadges {{min-height:22px;}}
+.pbadge {{display:inline-block; font-size:.72rem; padding:2px 8px; margin:0 4px 2px 0; border-radius:4px; background:#F0F0F0; color:{INK2};}}
 .block-container {{padding: 0.8rem 3rem 0.4rem 0.6rem; max-width: 100%;}}
 header[data-testid="stHeader"] {{height: 0; background: transparent;}}
 h1, h2, h3 {{margin: 0 !important; padding: 0 !important;}}
@@ -1202,7 +1306,9 @@ with main:
             wide = pw_.pivot_table(index=["vendor"], columns="fiscal_year", values="paid", aggfunc="sum").fillna(0.0)
             gov = pw_.groupby("vendor")["govt_unit"].any()
             yrs = [y for y in sorted(wide.columns) if y <= LAST_ACTUAL] or sorted(wide.columns)
-            wide = wide[yrs].sort_values(pay_year if pay_year in yrs else yrs[-1], ascending=False)
+            ylast = pay_year if pay_year in yrs else yrs[-1]
+            wide = wide[yrs].sort_values(ylast, ascending=False)
+            vals = wide.copy()                                   # numeric, by year (for cards)
             wide.columns = [f"FY{y}" for y in yrs]
             wide.insert(0, "Government unit", gov.reindex(wide.index).map({True: "Yes", False: ""}))
             wide.insert(1, "Controller oversight (FY25)", [oversight_badge(v) for v in wide.index])
@@ -1210,7 +1316,7 @@ with main:
             if "_pending_payee" in ss:
                 ss.payee_search = ss.pop("_pending_payee")
             sc1, sc2 = st.columns([4, 1])
-            search = sc1.text_input("Filter payees", placeholder="Filter payees, e.g. Tenderloin, Kaiser, Shelter",
+            search = sc1.text_input("Filter payees", placeholder="Search payees by name, e.g. Tenderloin, Kaiser, Shelter",
                                     key="payee_search", label_visibility="collapsed")
             if search:
                 wide = wide[wide["Payee"].str.contains(search, case=False, na=False, regex=False)]
@@ -1219,28 +1325,31 @@ with main:
             exact = [v for v in wide["Payee"] if search and v.lower() == search.strip().lower()]
             one = exact[0] if exact else (wide["Payee"].iloc[0] if len(wide) == 1 else None)
             if one:
+                st.button("‹ All payees", key="back-to-grid", type="tertiary",
+                          on_click=lambda: ss.__setitem__("_pending_payee", ""))
                 render_payee_profile(one)
             else:
-                st.caption("Click a row to open that payee's profile: City contracts, oversight commission memos and "
-                           "contract targets (homelessness grantees).")
-            mf = st.column_config.NumberColumn(format="$%,.0f")
-            ev = st.dataframe(wide.style.apply(_tint_oversight, subset=["Controller oversight (FY25)"]).format(
-                                  {c: "${:,.0f}" for c in wide.columns if c.startswith("FY")}),
-                              width="stretch", height=360 if one else 600, hide_index=True,
-                              column_config={c: mf for c in wide.columns if c.startswith("FY")},
-                              on_select="rerun", selection_mode="single-row", key=f"payee-table-{search}")
-            rows = getattr(getattr(ev, "selection", None), "rows", None) or []
-            if rows and wide["Payee"].iloc[rows[0]] != one:
-                ss._pending_payee = wide["Payee"].iloc[rows[0]]
-                st.rerun()
-            st.caption(f"{len(wide):,} payees for {sel_txt}"
+                render_payee_grid(vals.loc[wide["Payee"]], gov, yrs, ylast, sel_txt)
+            with st.expander("Full table: every payee, every year" if not one else "Payment history by year",
+                             expanded=bool(one)):
+                mf = st.column_config.NumberColumn(format="$%,.0f")
+                ev = st.dataframe(wide.style.apply(_tint_oversight, subset=["Controller oversight (FY25)"]).format(
+                                      {c: "${:,.0f}" for c in wide.columns if c.startswith("FY")}),
+                                  width="stretch", height=200 if one else 520, hide_index=True,
+                                  column_config={c: mf for c in wide.columns if c.startswith("FY")},
+                                  on_select="rerun", selection_mode="single-row", key=f"payee-table-{search}")
+                rows = getattr(getattr(ev, "selection", None), "rows", None) or []
+                if rows and wide["Payee"].iloc[rows[0]] != one:
+                    ss._pending_payee = wide["Payee"].iloc[rows[0]]
+                    st.rerun()
+            st.caption(f"Payees for {sel_txt}"
                        + (f" ({fund})" if fund != "All funds" else "")
                        + f". Actual payments FY{PAY_START}–FY{LAST_ACTUAL} from the Controller's vendor payments "
                          "(DataSF n9pm-xkyq). Payments between City departments (work orders) and payroll "
                          "aren't vendor payments, so totals are lower than spending. ⚑ / 'Controller oversight' = the payee had a "
                          "Controller corrective-action tier or unresolved findings in FY25 citywide nonprofit monitoring "
                          f"([report]({FLAG_SRC})). Change the selection in "
-                         f"“{spec['title']}”; this table follows it.")
+                         f"“{spec['title']}”; this page follows it.")
 
     # ================================================================ about / queries
     else:
