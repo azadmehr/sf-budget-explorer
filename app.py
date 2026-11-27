@@ -28,7 +28,54 @@ HAS_PAY = SNAPSHOT and os.path.exists(os.path.join(DATA_DIR, "payments.parquet")
 PAY_COLS = {"org_group", "dept", "bucket", "character", "object", "sub_object", "fund_type", "fund"}
 PAY_START = 2019
 FLAG_FILE = os.path.join(DATA_DIR, "payee_flags.parquet")   # official Controller oversight designations by payee
-FLAGS = (pd.read_parquet(FLAG_FILE).set_index("vendor")["note"].to_dict() if HAS_PAY and os.path.exists(FLAG_FILE) else {})
+_FL = pd.read_parquet(FLAG_FILE) if HAS_PAY and os.path.exists(FLAG_FILE) else pd.DataFrame(columns=["vendor", "level", "note"])
+FLAGS = _FL.set_index("vendor")["note"].to_dict()
+FLAG_LEVEL = _FL.set_index("vendor")["level"].astype(int).to_dict()   # 3 = Tier 3, 2 = Tier 2, 1 = unresolved FY25 findings
+# Status palette (reserved for state; always paired with an icon + word, never color alone)
+S_GOOD, S_WARN, S_SERIOUS, S_CRIT, S_NEUTRAL = "#0ca30c", "#fab219", "#ec835a", "#d03b3b", "#8a8984"
+TINT = {"good": "#dcf1dc", "warn": "#fdefcc", "serious": "#fbe2d7", "crit": "#f6d8d8", "neutral": "#efeeea"}
+OVERSIGHT = {3: ("⛔ Tier 3", S_CRIT, "crit"), 2: ("▲ Tier 2", S_SERIOUS, "serious"), 1: ("● Findings", S_WARN, "warn")}
+
+
+def oversight_badge(v):
+    lv = FLAG_LEVEL.get(v)
+    return f"{OVERSIGHT[lv][0]} · {FLAGS[v]}" if lv else ""
+
+
+def bar_colors(vendors, govt):
+    """Payee bars: status color for Controller-flagged payees, else blue (lighter for government units)."""
+    return [OVERSIGHT[FLAG_LEVEL[v]][1] if v in FLAG_LEVEL else (BLUE_MID if g else BLUE) for v, g in zip(vendors, govt)]
+
+
+def _tint_oversight(col):
+    return [f"background-color: {TINT[OVERSIGHT[3][2]]}" if str(x).startswith("⛔") else
+            f"background-color: {TINT['serious']}" if str(x).startswith("▲") else
+            f"background-color: {TINT['warn']}" if str(x).startswith("●") else "" for x in col]
+
+
+RESULT_STYLE = {"Met": ("✓ Met", "good"), "Missed": ("✗ Missed", "crit"), "Missed (finding)": ("✗ Missed (finding)", "crit"),
+                "Finding": ("! Finding", "serious"), "Not reported in memo": ("– Not reported", "neutral")}
+
+
+def _tint_result(col):
+    out = []
+    for x in col:
+        k = next((v[1] for v in RESULT_STYLE.values() if v[0] == x), None)
+        out.append(f"background-color: {TINT[k]}" if k else "")
+    return out
+
+
+def _tint_reported(col):
+    out = []
+    for x in col:
+        m = re.match(r"(\d+) of (\d+)", str(x))
+        out.append("" if not m else f"background-color: {TINT['neutral']}; color: #6b6a66" if m.group(1) == "0"
+                   else f"background-color: {TINT['good']}" if int(m.group(1)) / int(m.group(2)) >= 0.5 else "")
+    return out
+
+
+OVERSIGHT_LEGEND = ("Color key · Controller oversight: ⛔ red = Tier 3 (most severe) · ▲ orange = Tier 2 · "
+                    "● amber = unresolved FY25 monitoring findings · blue = none on record.")
 FLAG_SRC = "https://media.api.sf.gov/documents/FY25_Nonprofit_Monitoring_Program_Annual_Report_-_Final.pdf"
 FLAG_MARK = " ⚑"
 def _pq(name):
@@ -86,22 +133,26 @@ def render_home(R, year, pay_year):
         active=("contract_no", "size"), nobid=("no_bid", "mean")) if PCON is not None else pd.DataFrame(columns=["active", "nobid"])
     h["Organization"] = [(v.title() if v.isupper() else v) for v in h.vendor]
     h["Paid"] = h["total"]
-    h["Share"] = h["total"] / tot
-    h["Controller oversight (FY25)"] = [FLAGS.get(v, "") for v in h.vendor]
+    h["Share"] = (h["total"] / tot * 100).round(1)
+    h["Controller oversight (FY25)"] = [oversight_badge(v) for v in h.vendor]
     h["Active HSH contracts"] = h.vendor.map(con["active"]).astype("Int64")
-    h["No-bid share"] = h.vendor.map(con["nobid"])
-    h["Memos"] = h.vendor.map(m).astype("Int64")
+    h["No-bid share"] = (h.vendor.map(con["nobid"]) * 100).round(0)
+    h["Memos"] = [str(int(m[v])) if v in m.index else "" for v in h.vendor]
     h["Targets with a reported result"] = [f"{int(k.loc[v, 'rep'])} of {int(k.loc[v, 'n'])}" if v in k.index else "" for v in h.vendor]
     show = h[["Organization", "Paid", "Share", "Controller oversight (FY25)", "Active HSH contracts", "No-bid share", "Memos",
               "Targets with a reported result"]]
     st.caption(f"{len(h)} organizations paid {money(tot)} by Homelessness Services in FY{pay_year}. "
                "**Click a row** to open the organization's page.")
-    ev = st.dataframe(show, hide_index=True, width="stretch", height=420, on_select="rerun", selection_mode="single-row",
+    st.caption(OVERSIGHT_LEGEND + " Targets: green = at least half have a reported result; gray = none reported.")
+    sty = show.style.apply(_tint_oversight, subset=["Controller oversight (FY25)"]).apply(
+        _tint_reported, subset=["Targets with a reported result"]).format(
+        {"Paid": "${:,.0f}", "Share": "{:.1f}%", "No-bid share": "{:.0f}%"}, na_rep="")
+    ev = st.dataframe(sty, hide_index=True, width="stretch", height=420, on_select="rerun", selection_mode="single-row",
                       key=f"home-hom-{nonce}", column_config={
                           "Paid": st.column_config.NumberColumn(format="$%,.0f"),
-                          "Share": st.column_config.NumberColumn(format="percent"),
-                          "No-bid share": st.column_config.NumberColumn(format="percent"),
-                          "Controller oversight (FY25)": st.column_config.TextColumn(width="medium")})
+                          "Share": st.column_config.NumberColumn(format="%.1f%%"),
+                          "No-bid share": st.column_config.NumberColumn(format="%.0f%%"),
+                          "Controller oversight (FY25)": st.column_config.TextColumn(width="large")})
     rows = getattr(getattr(ev, "selection", None), "rows", None) or []
     if rows:
         open_payee(h.vendor.iloc[rows[0]])
@@ -116,7 +167,11 @@ def render_payee_profile(v):
     name = v.title() if v.isupper() else v
     st.markdown(f"#### {name}{FLAG_MARK if v in FLAGS else ''}")
     if v in FLAGS:
-        st.caption(f"⚑ {FLAGS[v]} ([Controller FY25 report]({FLAG_SRC}))")
+        lv = FLAG_LEVEL.get(v, 1)
+        color = {3: "red", 2: "orange", 1: "yellow"}[lv]
+        st.markdown(f":{color}-badge[{OVERSIGHT[lv][0]}] {FLAGS[v]} · [Controller FY25 report]({FLAG_SRC})")
+    else:
+        st.markdown(":gray-badge[No Controller oversight flag on record]")
     con = PCON[PCON.vendor == v] if PCON is not None else pd.DataFrame()
     mem = PMEMO[PMEMO.vendor == v].sort_values("date_dt", ascending=False) if PMEMO is not None else pd.DataFrame()
     kpi = PKPI[PKPI.vendor == v] if PKPI is not None else pd.DataFrame()
@@ -159,8 +214,11 @@ def render_payee_profile(v):
             st.caption("Service and outcome objectives from each contract's Appendix A. 'Result' shows only what the "
                        "approval memo itself reports; most memos report monitoring findings, not results against targets.")
             show = kpi.assign(_d=pd.to_datetime(kpi.date, errors="coerce")).sort_values(["_d", "program"], ascending=[False, True])[["program", "date", "kind", "objective", "status", "evidence", "url"]]
+            show = show.assign(status=show.status.map(lambda x: RESULT_STYLE.get(x, (x, None))[0]))
+            st.caption("Color key: ✓ green = met · ✗ red = missed · ! orange = monitoring finding · – gray = no result reported.")
             st.dataframe(show.rename(columns={"program": "Program", "date": "Memo date", "kind": "Type", "objective": "Objective",
-                                              "status": "Result in memo", "evidence": "Basis", "url": "Memo"}),
+                                              "status": "Result in memo", "evidence": "Basis", "url": "Memo"}).style.apply(
+                             _tint_result, subset=["Result in memo"]),
                          hide_index=True, width="stretch", height=300,
                          column_config={"Memo": st.column_config.LinkColumn(display_text="PDF"),
                                         "Objective": st.column_config.TextColumn(width="large")})
@@ -188,7 +246,9 @@ def flag_caption(names):
         return
     lines = [f"⚑ **{payee_label(m, 40).replace(FLAG_MARK, '')}**: {FLAGS[m]}" for m in hit[:6]]
     more = f"  \n…and {len(hit) - 6} more on the payees page." if len(hit) > 6 else ""
-    st.caption("  \n".join(lines) + more + f"  \n[Source: Controller FY25 Nonprofit Monitoring report]({FLAG_SRC})")
+    lines = [f"{OVERSIGHT[FLAG_LEVEL[m]][0].split()[0]} **{payee_label(m, 40).replace(FLAG_MARK, '')}**: {FLAGS[m]}" for m in hit[:6]]
+    st.caption(OVERSIGHT_LEGEND + "  \n" + "  \n".join(lines) + more
+               + f"  \n[Source: Controller FY25 Nonprofit Monitoring report]({FLAG_SRC})")
 FEEDBACK_URL = os.environ.get("FEEDBACK_URL", "https://github.com/azadmehr/sf-budget-explorer/issues/new/choose")
 WAREHOUSE_ID = os.environ.get("DATABRICKS_WAREHOUSE_ID", "3fadcb038eb8597b")
 CACHE_TTL = 300
@@ -885,7 +945,7 @@ with main:
                         fig = go.Figure(go.Bar(
                             x=v["now"] / unit, y=[payee_label(m) for m in v["member"]],
                             orientation="h", customdata=[[m] for m in v["member"]],
-                            marker=dict(color=[BLUE_MID if g else BLUE for g in v["govt_unit"]], cornerradius=3),
+                            marker=dict(color=bar_colors(v["member"], v["govt_unit"]), cornerradius=3),
                             text=[money(n) for n in v["now"]], textposition="outside", cliponaxis=False,
                             textfont=dict(color=INK2, size=10),
                             hovertext=[f"<b>{m}</b><br>Paid FY{pay_year}: {money(n)}<br>FY{pay_base}: {money(b)}"
@@ -1062,7 +1122,7 @@ with main:
                             f"{money(tot)} paid</div>", unsafe_allow_html=True)
                 fig = go.Figure(go.Bar(
                     x=pv["now"] / unit, y=[payee_label(v, 30) for v in pv["vendor"]],
-                    orientation="h", marker=dict(color=[BLUE_MID if g else BLUE for g in pv["govt_unit"]], cornerradius=3),
+                    orientation="h", marker=dict(color=bar_colors(pv["vendor"], pv["govt_unit"]), cornerradius=3),
                     text=[money(v) for v in pv["now"]], textposition="outside", cliponaxis=False,
                     textfont=dict(color=INK2, size=10),
                     hovertext=[f"<b>{v}</b><br>FY{pay_year}: {money(n)} ({n / tot:.1%} of payments)<br>"
@@ -1126,7 +1186,7 @@ with main:
             wide = wide[yrs].sort_values(pay_year if pay_year in yrs else yrs[-1], ascending=False)
             wide.columns = [f"FY{y}" for y in yrs]
             wide.insert(0, "Government unit", gov.reindex(wide.index).map({True: "Yes", False: ""}))
-            wide.insert(1, "Controller oversight (FY25)", [FLAGS.get(v, "") for v in wide.index])
+            wide.insert(1, "Controller oversight (FY25)", [oversight_badge(v) for v in wide.index])
             wide = wide.reset_index().rename(columns={"vendor": "Payee"})
             if "_pending_payee" in ss:
                 ss.payee_search = ss.pop("_pending_payee")
@@ -1145,7 +1205,9 @@ with main:
                 st.caption("Click a row to open that payee's profile: City contracts, oversight commission memos and "
                            "contract targets (homelessness grantees).")
             mf = st.column_config.NumberColumn(format="$%,.0f")
-            ev = st.dataframe(wide, width="stretch", height=360 if one else 600, hide_index=True,
+            ev = st.dataframe(wide.style.apply(_tint_oversight, subset=["Controller oversight (FY25)"]).format(
+                                  {c: "${:,.0f}" for c in wide.columns if c.startswith("FY")}),
+                              width="stretch", height=360 if one else 600, hide_index=True,
                               column_config={c: mf for c in wide.columns if c.startswith("FY")},
                               on_select="rerun", selection_mode="single-row", key=f"payee-table-{search}")
             rows = getattr(getattr(ev, "selection", None), "rows", None) or []
