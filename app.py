@@ -89,6 +89,7 @@ def _pq(name):
     f = os.path.join(DATA_DIR, name + ".parquet")
     return pd.read_parquet(f) if HAS_PAY and os.path.exists(f) else None
 PCON, PMEMO, PKPI = _pq("payee_contracts"), _pq("payee_memos"), _pq("memo_kpis")
+PKPU = PKPI[~PKPI.is_repeat] if PKPI is not None and "is_repeat" in PKPI else PKPI   # unique targets (amendment repeats counted once)
 HOM = "Homelessness Services (HOM)"
 HOM_CONTEXT = (
     "**Context for homelessness spending.** The Controller's [Assessment of Rapid Rehousing]"
@@ -96,8 +97,8 @@ HOM_CONTEXT = (
     "returned to homelessness within three years of moving in. The 2025–26 Civil Grand Jury's [\"At Scale, At Risk\"]"
     "(https://media.api.sf.gov/documents/2026_CGJ_Rpt_At_Scale_At_Risk_-_Upgrading_Data_and_Oversight_to_Improve_Homele_woZ0ksh.pdf) "
     "found contract reviews focus on fiscal compliance and occupancy, with no safety measures."
-    + (f" In {PKPI.memo_id.nunique()} HSH contract-approval memos reviewed here, "
-       f"{(PKPI.status == 'Not reported in memo').mean():.0%} of the {len(PKPI)} contract objectives have no reported result."
+    + (f" In {PKPU.memo_id.nunique()} HSH contract-approval memos reviewed here, "
+       f"{(PKPU.status == 'Not reported in memo').mean():.0%} of the {len(PKPU)} contract objectives have no reported result."
        if PKPI is not None else ""))
 
 
@@ -113,13 +114,13 @@ def render_home(R, year, pay_year):
     if HAS_PAY and PCON is not None and PKPI is not None:
         act = PCON[PCON.end >= pd.Timestamp.today().normalize()]
         nb = act[act.no_bid].agreed.sum() / max(act.agreed.sum(), 1)
-        rep = (PKPI.status != "Not reported in memo").mean()
+        rep = (PKPU.status != "Not reported in memo").mean()
         h0 = R["h_hom"]
         ov = h0[h0.vendor.isin(FLAGS)]
         stats = [
             (f"{rep:.0%}", "of contract targets have a reported result",
-             f"{len(PKPI)} service and outcome targets in {PKPI.memo_id.nunique()} oversight-commission approval memos; "
-             f"{int((PKPI.status != 'Not reported in memo').sum())} have a result stated.", None),
+             f"{len(PKPU)} service and outcome targets in {PKPU.memo_id.nunique()} oversight-commission approval memos; "
+             f"{int((PKPU.status != 'Not reported in memo').sum())} have a result stated.", None),
             (f"{nb:.0%}", "of active contract dollars are no-bid",
              f"{money(act[act.no_bid].agreed.sum())} of {money(act.agreed.sum())} awarded under emergency or "
              "Admin Code Ch. 21B no-bid authority (DataSF Supplier Contracts).", None),
@@ -162,7 +163,7 @@ def render_home(R, year, pay_year):
     st.markdown(f"#### Homelessness grantees · FY{pay_year}")
     h = R["h_hom"].copy()
     tot = h["total"].sum()
-    k = PKPI.groupby("vendor").agg(n=("status", "size"), rep=("status", lambda x: (x != "Not reported in memo").sum())) \
+    k = PKPU.groupby("vendor").agg(n=("status", "size"), rep=("status", lambda x: (x != "Not reported in memo").sum())) \
         if PKPI is not None else pd.DataFrame(columns=["n", "rep"])
     m = PMEMO.groupby("vendor").size() if PMEMO is not None else pd.Series(dtype=int)
     con = PCON[PCON.end >= pd.Timestamp.today().normalize()].groupby("vendor").agg(
@@ -397,8 +398,9 @@ def render_payee_profile(v):
                    "contract's purchasing authority (DataSF Supplier Contracts).")
     k3.metric("Commission memos", f"{len(mem)}", help="HSH Homelessness Oversight Commission approval packets found for this payee.")
     if len(kpi):
-        rep_ = (kpi.status != "Not reported in memo").sum()
-        k4.metric("Contract targets with a reported result", f"{rep_} of {len(kpi)}",
+        ku = kpi[~kpi.is_repeat] if "is_repeat" in kpi else kpi
+        rep_ = (ku.status != "Not reported in memo").sum()
+        k4.metric("Contract targets with a reported result", f"{rep_} of {len(ku)}",
                   f"{(kpi.status.str.startswith(('Missed', 'Finding', 'Not met'))).sum()} missed or with findings", delta_color="off")
     t1, t2, t3 = st.tabs(["Commission memos", "Contract targets", "HSH contracts"])
     with t1:
