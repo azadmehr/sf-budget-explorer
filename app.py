@@ -120,7 +120,10 @@ def render_home(R, year, pay_year):
         stats = [
             (f"{rep:.0%}", "of contract targets have a reported result",
              f"{len(PKPU)} service and outcome targets in {PKPU.memo_id.nunique()} oversight-commission approval memos; "
-             f"{int((PKPU.status != 'Not reported in memo').sum())} have a result stated.", None),
+             f"{int((PKPU.status != 'Not reported in memo').sum())} have a result stated."
+             + (lambda t: f" 20 largest grantees (FY26): {int((t.status != 'Not reported in memo').sum())} of {len(t)} "
+                          f"({(t.status != 'Not reported in memo').mean():.1%})." if len(t) else "")(
+                 PKPU[PKPU.top20_fy26] if "top20_fy26" in PKPU else PKPU.iloc[0:0]), None),
             (f"{nb:.0%}", "of active contract dollars are no-bid",
              f"{money(act[act.no_bid].agreed.sum())} of {money(act.agreed.sum())} awarded under emergency or "
              "Admin Code Ch. 21B no-bid authority (DataSF Supplier Contracts).", None),
